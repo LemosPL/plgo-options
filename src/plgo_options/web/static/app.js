@@ -11647,6 +11647,7 @@ document.getElementById("btn-run-optv2").addEventListener("click", async () => {
       carry_lean: Math.min(Math.max(parseFloat(document.getElementById("optv2-carry-lean")?.value || "0"), 0), 100) / 100,
       carry_horizon_days: parseFloat(document.getElementById("optv2-carry-horizon-days")?.value || "30"),
       max_carry_usd: maxCarry,
+      deribit_margin_usd: optNumOrNull("optv2-deribit-margin"),
       survive_drop_pct: surviveDrop,
       pillar_anchor: document.getElementById("optv2-pillar-anchor")?.checked || false,
       anchor_pillar: document.getElementById("optv2-anchor-pillar")?.value || "t90",
@@ -11917,6 +11918,7 @@ function optv2RenderResult(data) {
   const cash = data.cash_shift || 0;
   document.getElementById("optv2-sum-cash-shift").textContent =
     (cash >= 0 ? "+$" : "-$") + optv2Fmt(Math.abs(cash), 0);
+  optRenderDeribitMargin(data, "optv2-deribit-margin-used");
   // Carry (theta run-rate over the horizon), before → after; green when it fell.
   const carry = data.carry;
   const $carry = document.getElementById("optv2-sum-carry");
@@ -15223,7 +15225,29 @@ function optv4RenderRollCandidates() {
 // Render optimization result into the v3 KPI row + tabbed detail.
 // Carry and aggregate collateral survival, before → after — the same two
 // cards as v2's Summary (optv2RenderResult).
+// Blank input = null (off); "0" is a real value.
+function optNumOrNull(id) {
+  const raw = document.getElementById(id)?.value;
+  return raw === "" || raw === undefined ? null : parseFloat(raw);
+}
+
+// Initial margin the run's final trades add at Deribit, next to its limit input.
+function optRenderDeribitMargin(data, spanId) {
+  const $s = document.getElementById(spanId);
+  if (!$s) return;
+  const m = data.deribit_margin;
+  if (!m) { $s.textContent = ""; $s.title = ""; return; }
+  $s.textContent = `uses ~$${optv2Fmt(m.total_usd, 0)}`;
+  $s.style.color = m.total_usd > m.limit_usd * 1.005 + 1 ? "var(--red)" : "";
+  $s.title = `Initial margin the final trades add at Deribit, of the $${optv2Fmt(m.limit_usd, 0)} limit:\n` +
+    `short options $${optv2Fmt(m.short_usd, 0)}\nnew longs' premium $${optv2Fmt(m.premium_usd, 0)}\n` +
+    `perp (${optv2Fmt(m.perp_im_pct, 0)}% of notional) $${optv2Fmt(m.perp_usd, 0)}` +
+    (m.box_usd ? `\nof which the box neutralizer's box $${optv2Fmt(m.box_usd, 0)} (not in the LP's limit)` : "") +
+    (m.lp_usd != null ? `\nthe LP's own trades: $${optv2Fmt(m.lp_usd, 0)}` : "");
+}
+
 function optv4RenderCarryAndSurvival(data) {
+  optRenderDeribitMargin(data, "optv4-deribit-margin-used");
   const carry = data.carry;
   const $carry = document.getElementById("optv4-sum-carry");
   if ($carry) {
@@ -17000,6 +17024,7 @@ document.getElementById("btn-run-optv4")?.addEventListener("click", async () => 
       carry_lean: Math.min(Math.max(parseFloat(document.getElementById("optv4-carry-lean")?.value || "0"), 0), 100) / 100,
       carry_horizon_days: parseFloat(document.getElementById("optv4-carry-horizon-days")?.value || "30"),
       max_carry_usd: maxCarry,
+      deribit_margin_usd: optNumOrNull("optv4-deribit-margin"),
       survive_drop_pct: surviveDrop,
       co_move_beta: Math.max(parseFloat(document.getElementById("optv4-co-move-beta")?.value || "0") || 0, 0),
       pillar_anchor: document.getElementById("optv4-pillar-anchor")?.checked || false,

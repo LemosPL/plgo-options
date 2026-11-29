@@ -1221,6 +1221,7 @@
       "optv4-carry-lean": P.carry_lean != null ? 100 * P.carry_lean : 0,
       "optv4-carry-horizon-days": P.carry_horizon_days ?? 30,
       "optv4-max-carry": P.max_carry_usd ?? "",
+      "optv4-deribit-margin": P.deribit_margin_usd ?? "",
       "optv4-survive-drop": P.survive_drop_pct ?? "",
       "optv4-co-move-beta": P.co_move_beta ?? 0,
       "optv4-anchor-pillar": P.anchor_pillar || "t90",

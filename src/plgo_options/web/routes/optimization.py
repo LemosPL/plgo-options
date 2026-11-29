@@ -271,6 +271,10 @@ class OptimizationParams(BaseModel):
     carry_horizon_days: float = 30.0
     carry_weight: float = 0.0
     max_carry_usd: float | None = None
+    # Deribit margin: hard limit on the initial margin this run's Deribit legs add (short
+    # options at Deribit's standard margin, new longs' premium, the perp), USD. Set it to
+    # the Deribit account's available funds, or a share of them. None (default) = no limit.
+    deribit_margin_usd: float | None = None
     # Carry Lean (0-1): place the book's carry between the run's own solution
     # (0, off) and the lowest carry the other settings allow (1), as a hard
     # cap; combined with max_carry_usd by taking the tighter of the two.
@@ -620,6 +624,7 @@ async def run_optimizer(params: OptimizationParams):
         carry_horizon_days=params.carry_horizon_days,
         carry_weight=params.carry_weight,
         max_carry_usd=params.max_carry_usd,
+        deribit_margin_usd=params.deribit_margin_usd,
         carry_lean=params.carry_lean,
         aggregate_collateral=aggregate_collateral,
         survive_drop_pct=params.survive_drop_pct,

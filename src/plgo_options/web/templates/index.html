@@ -1871,6 +1871,11 @@
           <input type="number" id="optv2-max-carry" step="10000" min="0" style="width:7rem"
             title="Hard cap on the whole book's carry (theta run-rate over Carry Days) after this run's trades. Blank = no cap (default). Like Max CP Loss, too tight a cap makes the run infeasible instead of trading off against the fit. The cap binds on the LP's trades; the final trades (after box neutralizer, re-hedge and Max Trades) can land slightly off it.">
         </label>
+        <label class="pf-filter-label">Deribit Margin ($)
+          <input type="number" id="optv2-deribit-margin" step="50000" min="0" style="width:7rem"
+            title="Hard limit on the initial margin this run's Deribit legs add at Deribit, USD: short options at Deribit's standard margin (max(15% of spot - OTM, 10% of spot) + mark, per contract), new longs' premium, the perp at 4% of notional; each instrument on its own, no spread credit. Set it to the Deribit account's available funds, or a share of them. Blank = no limit (default). Too tight a limit makes the run infeasible. The limit binds on the LP's trades; the final trades (after box neutralizer, re-hedge and Max Trades) can land slightly off it.">
+          <span id="optv2-deribit-margin-used" style="font-size:0.75rem;opacity:0.7"></span>
+        </label>
         <label class="pf-filter-label">Target Expiry
           <select id="optv2-target-expiry" style="width:8rem">
             <option value="">Select maturity…</option>
@@ -2897,6 +2902,11 @@
           <div class="optv3-field">
             <label for="optv4-max-carry">Max carry ($) <input type="number" id="optv4-max-carry" step="10000" min="0"></label>
             <p class="optv3-hint">Hard cap on the whole book's carry (theta run-rate over Carry days) after this run's trades. Blank = no cap (default). Like Max CP loss, too tight a cap makes the run infeasible instead of trading off against the fit. The cap binds on the LP's trades; the final trades (after box neutralizer, re-hedge and Max trades) can land slightly off it.</p>
+          </div>
+          <div class="optv3-field">
+            <label for="optv4-deribit-margin">Deribit margin ($) <input type="number" id="optv4-deribit-margin" step="50000" min="0"></label>
+            <span id="optv4-deribit-margin-used" class="optv3-hint"></span>
+            <p class="optv3-hint">Hard limit on the initial margin this run's Deribit legs add at Deribit, USD: short options at Deribit's standard margin (max(15% of spot - OTM, 10% of spot) + mark, per contract), new longs' premium, the perp at 4% of notional; each instrument on its own, no spread credit. Set it to the Deribit account's available funds, or a share of them. Blank = no limit (default). Too tight a limit makes the run infeasible. The limit binds on the LP's trades; the final trades (after box neutralizer, re-hedge and Max Trades) can land slightly off it.</p>
           </div>
           <div class="optv3-field">
             <label for="optv4-survive-drop">Survive drop (%) <input type="number" id="optv4-survive-drop" step="5" min="0" max="95"></label>
@@ -4716,8 +4726,8 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=232"></script>
-<script src="/static/agents.js?v=33"></script>
+<script src="/static/app.js?v=233"></script>
+<script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>
 <script src="/static/sandbox.js?v=2"></script>

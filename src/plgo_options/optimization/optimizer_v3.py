@@ -113,6 +113,45 @@ EXCHANGE_COSTS_BY_ASSET: dict[str, dict[str, dict[str, float]]] = {
 }
 
 
+# Deribit margin (run_lp's deribit_margin_usd): what this run's Deribit legs add to the
+# account's initial margin, under Deribit's standard (not portfolio) margin, conservative
+# like the execution bot's pre-send check (execution/rails.margin_check):
+#   short option   max(0.15 - OTM/S, 0.10) x S + mark, per contract (Deribit's formula for
+#                  ETH; a put's maintenance margin is always below it)
+#   long option    its premium (cash leaves the account; no credit for the option's value)
+#   perp           DERIBIT_PERP_IM_PCT of the notional, either side
+# Each instrument is margined on its own: no credit for spreads, as standard margin gives
+# none. Buying back a short or selling a held perp frees its margin; selling a long frees
+# nothing. Positions the run cannot trade keep their margin, which the limit (the account's
+# available funds, or a share of them) already leaves out.
+DERIBIT = "deribit"
+DERIBIT_PERP_IM_PCT = 4.0
+
+
+def deribit_short_im_usd(opt: str, strike: float, spot: float, mark_usd: float) -> float:
+    """Deribit's standard initial margin of one short ETH option, USD."""
+    otm = max(0.0, strike - spot) if opt == "C" else max(0.0, spot - strike)
+    return max(0.15 * spot - otm, 0.10 * spot) + max(float(mark_usd), 0.0)
+
+
+def deribit_margin_used(legs: dict, net_by_key: dict) -> dict[str, float]:
+    """Initial margin a change of ``net_by_key`` (leg key -> contracts traded) adds over
+    ``legs`` (leg key -> deribit_margin_legs entry), USD, by kind."""
+    out = {"short_usd": 0.0, "premium_usd": 0.0, "perp_usd": 0.0}
+    for key, traded in net_by_key.items():
+        leg = legs.get(key)
+        if leg is None or not traded:
+            continue
+        e, f = leg["existing"], leg["existing"] + traded
+        if leg["perp"]:
+            out["perp_usd"] += leg["im"] * (abs(f) - abs(e))
+        else:
+            out["short_usd"] += leg["im"] * (max(0.0, -f) - max(0.0, -e))
+            out["premium_usd"] += leg["premium"] * max(0.0, max(0.0, f) - max(0.0, e))
+    out["total_usd"] = sum(out.values())
+    return out
+
+
 def _with_exchange_costs(param, default, name: str, asset: str):
     """``param`` (``default`` when None), with each exchange's measured ``name`` cost
     added for an exchange it does not name. An explicit scalar still means every
@@ -1365,6 +1404,9 @@ class OptimizerV3(BaseOptimizer):
                  carry_horizon_days: float = 30.0,
                  carry_weight: float = 0.0,
                  max_carry_usd: float | None = None,
+                 # Deribit margin: the most initial margin, USD, this run's Deribit
+                 # legs may add (see deribit_margin_used); None = no limit.
+                 deribit_margin_usd: float | None = None,
                  # Carry Lean (0-1): place the book's carry between the run's
                  # own solution (0) and the lowest carry the other settings
                  # allow (1, floored at zero), as a hard cap — see run_lp.
@@ -1905,6 +1947,9 @@ class OptimizerV3(BaseOptimizer):
             for c in candidates
         ])
 
+        dbt_legs = self._deribit_margin_legs(candidates) if deribit_margin_usd is not None else {}
+        dbt_lp = {"limit_usd": float(deribit_margin_usd), "legs": dbt_legs} if dbt_legs else None
+
         lp = CollateralOptimization(self.asset, counterparties)
         lp_args = (spot_arr, spot_weights, residual, candidates, c_payoffs)
         lp_kwargs = dict(
@@ -1940,6 +1985,7 @@ class OptimizerV3(BaseOptimizer):
             max_carry_usd=max_carry_usd,
             aggregate_collateral=agg_lp,
             pillar_anchor=pillar_anchor_rows,
+            deribit_margin=dbt_lp,
         )
         lp_result = lp.optimize(*lp_args, **lp_kwargs)
 
@@ -2028,6 +2074,12 @@ class OptimizerV3(BaseOptimizer):
                     f" Survive drop {float(survive_drop_pct):g}% may be out of reach: today's book keeps the "
                     f"aggregate netted collateral balance positive down to about -{surv:.0f}%."
                 )
+            if dbt_lp is not None:
+                message += (
+                    f" Deribit margin may be too tight: ${float(deribit_margin_usd):,.0f} of initial margin "
+                    f"for this run's Deribit legs (short options at Deribit's standard margin, new longs' "
+                    f"premium, the perp at {DERIBIT_PERP_IM_PCT:g}%)."
+                )
             if max_carry_usd is not None:
                 message += (
                     f" Max carry may be too tight: the book's theta run-rate is ${base_decay:,.0f} over "
@@ -2037,6 +2089,11 @@ class OptimizerV3(BaseOptimizer):
             return {"status": "lp_failed", "message": message}
 
         net_qty = lp_result["net_qty"]
+        dbt_lp_used = None
+        if dbt_lp is not None:
+            dbt_lp_used = deribit_margin_used(dbt_legs, {
+                name: sum(sign * float(net_qty[j]) for j, sign in leg["members"]) for name, leg in dbt_legs.items()})
+            print(f"deribit margin (LP): {dbt_lp_used['total_usd']:,.0f} of {float(deribit_margin_usd):,.0f}")
 
         # "Before" = full portfolio from held_positions (all expiries, all counterparties).
         # Prices come from candidates where available, fall back to 0.
@@ -2488,6 +2545,50 @@ class OptimizerV3(BaseOptimizer):
             "theta_per_day_before": round(theta_before, 2),
             "theta_per_day_after": round(theta_after, 2),
         }
+        deribit_margin = None
+        if deribit_margin_usd is not None:
+            # The final trades' (after rounding, box neutralizer, re-hedge, Max Trades), not the LP's.
+            final_legs = dict(dbt_legs)
+            net_by_key: dict[str, float] = {}
+            net_no_box: dict[str, float] = {}
+            for t in trades:
+                if (str(t.get("counterparty") or "").strip().lower() != DERIBIT or not t.get("qty")
+                        or t.get("strategy") == "ROLL_UNWIND"):   # closes a held leg: frees margin, not counted
+                    continue
+                name = t["instrument"]
+                if name not in final_legs:   # a leg no candidate trades (e.g. a box neutralizer's)
+                    perp, price = t.get("opt") == "F", float(t.get("bs_price_usd") or 0.0)
+                    final_legs[name] = {
+                        "existing": 0.0, "perp": perp, "premium": 0.0 if perp else price,
+                        "im": DERIBIT_PERP_IM_PCT / 100.0 * price if perp
+                        else deribit_short_im_usd(t["opt"], float(t["strike"]), float(self.spot), price)}
+                net_by_key[name] = net_by_key.get(name, 0.0) + float(t["qty"])
+                if t.get("strategy") != "BOX_NEUTRALIZER":
+                    net_no_box[name] = net_no_box.get(name, 0.0) + float(t["qty"])
+            used = deribit_margin_used(final_legs, net_by_key)
+            box_usd = used["total_usd"] - deribit_margin_used(final_legs, net_no_box)["total_usd"]
+            deribit_margin = {"limit_usd": float(deribit_margin_usd), "perp_im_pct": DERIBIT_PERP_IM_PCT,
+                              **{k: round(v, 2) for k, v in used.items()},
+                              # of which the box neutralizer's Deribit box, which the LP does not see
+                              "box_usd": round(box_usd, 2),
+                              "lp_usd": None if dbt_lp_used is None else round(dbt_lp_used["total_usd"], 2)}
+            print(f"deribit margin: {used['total_usd']:,.0f} of {float(deribit_margin_usd):,.0f} "
+                  f"(short {used['short_usd']:,.0f}, premium {used['premium_usd']:,.0f}, perp {used['perp_usd']:,.0f}, "
+                  f"box {box_usd:,.0f})")
+            if used["total_usd"] > float(deribit_margin_usd) * 1.005 + 1.0:
+                why = []
+                if box_usd > 1.0:
+                    why.append(f"the box neutralizer's Deribit box adds ~${box_usd:,.0f} (each leg margined on its own "
+                               f"under standard margin): turn the box neutralizer off, or leave room for it")
+                if max_trades_note:
+                    why.append("no solution fits in Max Trades (see above)")
+                if not why:
+                    why.append("the re-hedge / rounding moved it afterwards")
+                dbt_warning = (f"Deribit margin not met by the final trades: ~${used['total_usd']:,.0f} of initial "
+                               f"margin vs the ${float(deribit_margin_usd):,.0f} limit. The LP met it, but "
+                               + "; ".join(why) + ".")
+                message = f"{message} {dbt_warning}" if message else dbt_warning
+
         print(f"carry over {carry_h:g}d: {carry_before:,.0f} -> {carry_after:,.0f}  "
               f"(theta/day {theta_before:,.0f} -> {theta_after:,.0f})")
 
@@ -2497,6 +2598,8 @@ class OptimizerV3(BaseOptimizer):
             "asset": self.asset,
             "target_expiry": target_expiry,
             "carry": carry,
+            # Initial margin the final trades add at Deribit, by kind, and the limit; None when off.
+            "deribit_margin": deribit_margin,
             # Aggregate netted collateral balance (Collateral tab basis, all
             # counterparties, free rebalancing) at spot moves, before/after.
             "aggregate_collateral": aggregate_report,
@@ -3864,6 +3967,34 @@ class OptimizerV3(BaseOptimizer):
                     (c.call_low_leg, -qty, c.kind), (c.call_high_leg, qty, c.kind)]
         else:
             return [(c, qty, "NAKED")]
+
+    def _leg_instrument(self, leg) -> str:
+        if leg.opt == "F":
+            return f"{self.asset}-PERPETUAL"
+        return f"{self.asset}-{leg.expiry_code}-{np.round(leg.strike, self.asset_precision)}-{leg.opt}"
+
+    def _deribit_margin_legs(self, candidates) -> dict[str, dict]:
+        """Every Deribit leg the candidates trade, by instrument (the trades table's name):
+        the (candidate index, sign) pairs that move it, the position held (a naked
+        candidate's existing_qty), and its margin per contract (see deribit_margin_used)."""
+        legs: dict[str, dict] = {}
+        for j, c in enumerate(candidates):
+            for leg, sign, kind in self._candidate_trade_legs(c, 1):
+                if str(getattr(leg, "counterparty", "") or "").strip().lower() != DERIBIT:
+                    continue
+                name = self._leg_instrument(leg)
+                price = float(getattr(leg, "bs_price_usd", 0.0) or 0.0)
+                perp = leg.opt == "F"
+                d = legs.setdefault(name, {
+                    "members": [], "existing": 0.0, "perp": perp,
+                    "im": DERIBIT_PERP_IM_PCT / 100.0 * price if perp
+                    else deribit_short_im_usd(leg.opt, float(leg.strike), float(self.spot), price),
+                    "premium": 0.0 if perp else price,
+                })
+                d["members"].append((j, float(sign)))
+                if kind == "NAKED" and getattr(c, "existing_qty", 0.0):
+                    d["existing"] = float(c.existing_qty)
+        return legs
 
     def _leg_group_costs(
             self,
