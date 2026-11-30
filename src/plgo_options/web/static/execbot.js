@@ -577,7 +577,8 @@
         $("xb-r-create").disabled = false;
         return;
       }
-      status(`${r.created.length} ${p.mode} order(s) created.` + (refused ? ` Refused: ${refused}` : ""), !!refused);
+      status(`${r.created.length} ${p.mode} order(s) created.` + (refused ? ` Refused: ${refused}` : "")
+        + (r.hedge && r.hedge.note ? ` ${r.hedge.note}.` : ""), !!refused);
       review = null;
       $("xb-review").style.display = "none";
       await load();

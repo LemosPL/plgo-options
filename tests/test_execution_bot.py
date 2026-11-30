@@ -803,6 +803,39 @@ def test_an_accepted_rfq_goes_into_the_cost_table_as_rfq_legs_and_starts_no_rest
     run(body)
 
 
+def test_a_refused_leg_takes_its_delta_out_of_the_perp_hedge(monkeypatch):
+    mk = lambda inst, side, qty: routes.OrderCreate(instrument=inst, side=side, qty=qty, hours=6,  # noqa: E731
+                                                    mode="testnet", confirmed=True)
+    deltas = {"ETH-25DEC26-1670-C": 0.6, "ETH-25DEC26-2000-P": -0.3}
+
+    async def delta(instrument):
+        return deltas.get(instrument)
+    monkeypatch.setattr(routes, "_delta", delta)
+    call, put, other = mk("ETH-25DEC26-1670-C", "buy", 50), mk("ETH-25DEC26-2000-P", "sell", 20), mk(NAME, "buy", 10)
+
+    async def body():
+        # buy 50 calls (+30) and sell 20 puts (+6) hedged by selling 36 + the kept leg's 4: the calls refused
+        valid, h = await routes._resize_hedge([call, put, other, mk("ETH-PERPETUAL", "sell", 40)],
+                                              [put, other, mk("ETH-PERPETUAL", "sell", 40)])
+        assert h["to"] == "sell 10" and valid[-1].qty == 10 and valid[-1].side == "sell" and len(valid) == 3
+        # the hedge goes to ~0: not sent, said why
+        valid, h = await routes._resize_hedge([call, other, mk("ETH-PERPETUAL", "sell", 30.4)],
+                                              [other, mk("ETH-PERPETUAL", "sell", 30.4)])
+        assert valid == [other] and h["to"] is None and "dropped" in h["refused"]["reason"]
+        # past zero: the side flips
+        valid, h = await routes._resize_hedge([call, other, mk("ETH-PERPETUAL", "sell", 20)],
+                                              [other, mk("ETH-PERPETUAL", "sell", 20)])
+        assert h["to"] == "buy 10"
+        # no delta to go by: the hedge stays, the page says so
+        valid, h = await routes._resize_hedge([other, other.model_copy(update={"instrument": "ETH-25DEC26-1500-C"}),
+                                               mk("ETH-PERPETUAL", "sell", 20)], [other, mk("ETH-PERPETUAL", "sell", 20)])
+        assert valid[-1].qty == 20 and "by hand" in h["note"]
+        # nothing refused: untouched
+        assert (await routes._resize_hedge([other, mk("ETH-PERPETUAL", "sell", 20)],
+                                           [other, mk("ETH-PERPETUAL", "sell", 20)]))[1] == {}
+    asyncio.run(body())
+
+
 def test_rails_cut_each_take_to_the_per_take_cap(tmp_path, monkeypatch):
     from plgo_options.execution import rails
     run = _db(tmp_path, "take.db")
@@ -1139,6 +1172,10 @@ def test_a_venue_batch_the_account_cannot_margin_is_not_created_at_all(tmp_path,
     mk = lambda inst, side, qty, mode="testnet": routes.OrderCreate(instrument=inst, side=side, qty=qty, hours=6,  # noqa: E731
                                                                     mode=mode, confirmed=True)
 
+    async def delta(instrument):
+        return -0.1
+    monkeypatch.setattr(routes, "_delta", delta)
+
     async def body():
         v = _margin_venue(monkeypatch, available=90.0)
         # sell 400 puts at 0.2 ETH each = 80 ETH, buy 100 calls at 0.05 = 5, the perp ~0.7: 85.7 > 90% of 90
@@ -1154,6 +1191,7 @@ def test_a_venue_batch_the_account_cannot_margin_is_not_created_at_all(tmp_path,
                                                            mk("ETH-PERPETUAL", "buy", 34)]), req)
         assert len(r["created"]) == 3 and "error" not in r
         assert r["refused"] == [{"instrument": "ETH-25DEC26-1670-P", "reason": "ETH-25DEC26-1670-P is not listed on testnet"}]
+        assert r["hedge"]["to"] == "buy 35"                           # the 10 short puts' +1 ETH no longer hedged
         assert (NAME, "buy", 100) not in v.asked
         # the open orders' remainders count too: 350 more puts no longer fit
         v = _margin_venue(monkeypatch, available=100.0)

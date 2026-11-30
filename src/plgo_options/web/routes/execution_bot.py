@@ -45,6 +45,7 @@ RATE_LIMITED = ("Deribit is rate-limiting this server (too many requests from it
                 "on the same machine): try again in a few seconds")
 INSTRUMENT = re.compile(r"ETH-\d{1,2}[A-Z]{3}\d{2}-\d+-[CP]")
 API = "https://www.deribit.com/api/v2/public"
+HEDGE_MIN = 1.0  # ETH: a perp hedge under this, once the refused legs are out of it, is not sent
 
 
 def _require_token(token: str | None) -> None:
@@ -209,7 +210,8 @@ class Batch(BaseModel):
 async def create_batch(req: Batch, request: Request):
     """Every valid order is created; the others come back with their reason. A perp hedge in the batch
     is created last, keeping pace with the option orders created with it (perp.py). A testnet or live
-    batch the account cannot margin is created not at all (rails.margin_check): ``error`` says why."""
+    batch the account cannot margin is created not at all (rails.margin_check): ``error`` says why. Option
+    legs refused take their delta out of the perp hedge (_resize_hedge): ``hedge`` says how."""
     now, by = time.time(), (current_user(request) or {}).get("email", "")
     created, refused, valid = [], [], []
     for o in sorted(req.orders, key=lambda o: o.instrument == perp.INSTRUMENT):
@@ -223,9 +225,49 @@ async def create_batch(req: Batch, request: Request):
     refused += unlisted
     if err:
         return {"created": [], "refused": refused, "error": err, "margin": err}
+    valid, hedge = await _resize_hedge(req.orders, valid)
+    if hedge.get("refused"):
+        refused.append(hedge.pop("refused"))
     for o in valid:
         created.append(await _create(o, by, now, hedge_of=list(created)))
-    return {"created": created, "refused": refused}
+    return {"created": created, "refused": refused} | ({"hedge": hedge} if hedge else {})
+
+
+async def _delta(instrument: str) -> float | None:
+    """An option's delta on Deribit production (contract = 1 ETH), or None."""
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.get(f"{API}/get_order_book", params={"instrument_name": instrument, "depth": 1})
+        return float(((r.json().get("result") or {}).get("greeks") or {})["delta"]) if r.status_code == 200 else None
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        return None
+
+
+async def _resize_hedge(asked: list[OrderCreate], valid: list[OrderCreate]) -> tuple[list[OrderCreate], dict]:
+    """The batch's perp hedge cut by the delta of the option legs refused (not listed, expiring...), which
+    will not trade: (the orders to create, what was done to the perp, empty if nothing). A hedge left at
+    under HEDGE_MIN ETH is dropped; one that crosses zero changes side."""
+    hedges = [o for o in valid if o.instrument == perp.INSTRUMENT]
+    gone = [o for o in asked if o.instrument != perp.INSTRUMENT and o not in valid]
+    if len(hedges) != 1 or not gone:
+        return valid, {}
+    h = hedges[0]
+    deltas = {o.instrument: await _delta(o.instrument) for o in gone}
+    if missing := [i for i, d in deltas.items() if d is None]:
+        return valid, {"note": f"perp hedge left at {h.side} {h.qty:g}: no delta for {', '.join(missing)}, "
+                               f"which was refused; resize it by hand"}
+    sign = lambda o: 1.0 if o.side == "buy" else -1.0  # noqa: E731
+    # the hedge was -(sum of the legs' delta): the refused legs' share comes back out of it
+    new = round(sign(h) * h.qty + sum(sign(o) * o.qty * deltas[o.instrument] for o in gone), 1)
+    was = f"{h.side} {h.qty:g}"
+    why = "the delta of " + ", ".join(f"{o.side} {o.qty:g} {o.instrument} ({deltas[o.instrument]:+.2f})" for o in gone)
+    rest = [o for o in valid if o is not h]
+    if abs(new) < HEDGE_MIN:
+        return rest, {"from": was, "to": None, "refused": {"instrument": h.instrument,
+                      "reason": f"perp hedge {was} dropped: ~{new:g} ETH left without {why}"}}
+    h2 = h.model_copy(update={"side": "buy" if new > 0 else "sell", "qty": abs(new)})
+    return rest + [h2], {"from": was, "to": f"{h2.side} {h2.qty:g}", "note": f"perp hedge {was} -> {h2.side} "
+                                                                           f"{h2.qty:g}, without {why}"}
 
 
 class PreviewReq(BaseModel):
