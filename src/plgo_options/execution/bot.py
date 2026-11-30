@@ -36,8 +36,9 @@ Deribit testnet through the connector, checked healthy first; it fills only if
 testnet's own book has something at our limit, so it proves the order path (labels,
 fills, fees, recording), not our costs. An IOC that meets nothing is recorded as
 no_fill and starts no rest. "live": the same on Deribit production, off unless Lucas
-switches it on. Both venue modes go through the rails (rails.py): daily caps on contracts
-and premium, and a position check around each IOC that halts the mode on a mismatch.
+switches it on. Both venue modes go through the rails (rails.py): a cap on each IOC's size,
+daily caps on contracts and premium, and a position check around each IOC that halts the
+mode on a mismatch.
 """
 
 from __future__ import annotations
@@ -196,16 +197,18 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
             return depth
 
         conn = PaperConnector(top, fee_fn=deribit_option_fee, clock=lambda: now, depth=levels)
-        qty = d.qty
+        qty, cut = d.qty, ""
     else:  # a venue: the rails first (rails.py)
         if halt := (await store.halts()).get(o.mode):
             detail = f"{o.mode} halted by a failed position check: {halt['reason']}; clear it on the page"
             await _tick(o, now, "halted", record, detail=detail, **ctx)
             return {"id": o.id, "action": "halted", "detail": detail}
-        qty, why = await rails.room(o.mode, d.qty, d.limit_price * S, now)
+        qty, cut = rails.take_size(o.mode, d.qty)
+        qty, why = await rails.room(o.mode, qty, d.limit_price * S, now)
         if qty < QTY_STEP:
             await _tick(o, now, "day_cap", record, detail=why + ": nothing sent", **ctx)
             return {"id": o.id, "action": "day_cap", "detail": why}
+        cut = why or cut
         try:
             conn = CONNECTORS[o.mode]()
             ok = await conn.healthy()  # auth, rate limit, ETH locked, or an earlier send still in doubt
@@ -257,7 +260,7 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
                           cost_usd=(usd - fair["fair"] if o.side == "buy" else fair["fair"] - usd) + fee_per,
                           S=S, iv=fair["iv"], vega=fair["vega"]))   # the market at the fill: its markouts start here
     await store.add_fills(o.id, fills)
-    await _tick(o, now, "take", record, qty=st.filled_qty, detail=d.detail if qty == d.qty else f"{d.detail}; cut to {qty:g} by the {o.mode} daily cap", **ctx)
+    await _tick(o, now, "take", record, qty=st.filled_qty, detail=d.detail if qty == d.qty else f"{d.detail}; cut to {qty:g} by the {cut}", **ctx)
     if o.mode != "paper":  # the account must show what we just recorded, or nothing more is sent in this mode
         if bad := await rails.reconcile(conn, o.instrument, before, st.filled_qty if o.side == "buy" else -st.filled_qty):
             await store.set_halt(o.mode, bad, now)

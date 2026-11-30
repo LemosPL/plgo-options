@@ -143,9 +143,9 @@ async def _check(req: OrderCreate, now: float) -> str | None:
         return "no testnet key on this server: set DERIBIT_TESTNET_CLIENT_ID and DERIBIT_TESTNET_CLIENT_SECRET"
     if req.instrument == perp.INSTRUMENT:  # the hedge: no option checks, no contract cap
         if req.mode != "paper" and not req.confirmed:
-            return rails.check_create(req.mode, 0, False)
+            return rails.check_create(req.mode, False)
         return rails.live_blocker() if req.mode == "live" else None
-    if err := rails.check_create(req.mode, req.qty, req.confirmed):
+    if err := rails.check_create(req.mode, req.confirmed):
         return err
     if not INSTRUMENT.fullmatch(req.instrument):
         return "instrument must look like ETH-25DEC26-2500-C"

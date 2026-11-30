@@ -86,7 +86,7 @@
     $("xb-cards").innerHTML =
       card("Modes", ["Paper", st.modes && st.modes.testnet && "Testnet", st.modes && st.modes.live && "Live"].filter(Boolean).join(" · "),
         [st.modes && st.modes.testnet ? used("testnet") : "no testnet key on this server", st.modes && st.modes.live ? used("live") : esc(st.live_note || ""),
-          `max ${fmt(cp.order_contracts)} contracts an order`].join(" · "), Object.keys(halts).length ? "color:var(--red)" : "")
+          `max ${fmt(cp.take_contracts)} contracts an IOC`].join(" · "), Object.keys(halts).length ? "color:var(--red)" : "")
       + card("Kill switch", st.kill_switch ? "ON" : "off", st.kill_switch ? "nothing is sent while it is on" : "Agents page controls it",
         st.kill_switch ? "color:var(--red)" : "")
       + card("Last run", lt.ts ? when(lt.ts) : "—", lt.ts ? `${fmt(lt.n)} order(s) · ${fmt(lt.passes || 1)} pass(es) · ${fmt(lt.takes || 0)} take(s)${lt.quotes ? ` · quotes ${esc(lt.quotes)}` : ""}${lt.halted ? " · halted" : ""}${lt.failed ? ` · ${fmt(lt.failed)} failed (${esc(lt.error || "")})` : ""}` : "no run yet: is the scheduler job deployed?")
@@ -319,11 +319,13 @@
   function confirmVenue(orders, mode) {
     if (mode === "paper") return true;
     const st = lastStatus || {}, cp = st.caps || {}, td = (st.today || {})[mode] || {};
-    const over = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL") && o.qty > cp.order_contracts);
+    const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL")).reduce((a, o) => a + o.qty, 0);
+    const left = Math.max(0, (cp.day_contracts || 0) - (td.contracts || 0));
     const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
     const ok = confirm(`Send ${orders.length} order(s) to Deribit ${mode === "live" ? "PRODUCTION (real money)" : "testnet"}?\n\n${lines}\n\n`
       + `Today in ${mode}: ${fmt(td.contracts || 0)} of ${fmt(cp.day_contracts)} contracts, $${fmt(td.premium_usd || 0)} of $${fmt(cp.day_premium_usd)} premium.`
-      + (over.length ? `\n${over.length} order(s) over the ${fmt(cp.order_contracts)}-contract cap will be refused.` : ""));
+      + (total > left ? `\n${fmt(total)} option contracts in all, ${fmt(left)} left under today's cap: the bot stops at the cap, `
+        + "the rest waits for tomorrow's (UTC) or is left at the deadline." : ""));
     if (ok) orders.forEach((o) => { o.confirmed = true; });
     return ok;
   }

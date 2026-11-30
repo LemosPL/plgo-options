@@ -4,7 +4,9 @@
                        it once testnet has run) and the connector is really on production
                        (DERIBIT_TESTNET=0, DERIBIT_CONNECTOR_PRODUCTION=1, a production key)
     confirmation       a testnet or live order is created only with confirmed=true (the page asks first)
-    size per order     at most MAX_ORDER_CONTRACTS contracts per order
+    size per take      each IOC sends at most EXEC_MAX_TAKE_CONTRACTS option contracts (the order's own
+                       per-take cap can be lower); an order can be any size, so an optimizer leg goes
+                       whole, as one order, and the daily caps limit what it trades in a day
     daily caps         per mode, since 00:00 UTC: at most MAX_DAY_CONTRACTS contracts and
                        MAX_DAY_PREMIUM_USD of premium filled (every fill of the mode, Block RFQ legs
                        included); a take that would pass either is cut down to what is left, or not sent
@@ -48,7 +50,9 @@ def live_enabled() -> bool:
 
 
 def caps() -> dict[str, float]:
-    return {"order_contracts": _num("EXEC_MAX_ORDER_CONTRACTS", 250),
+    # EXEC_MAX_ORDER_CONTRACTS is the old name, from when it capped a whole order
+    take = _num("EXEC_MAX_TAKE_CONTRACTS", _num("EXEC_MAX_ORDER_CONTRACTS", 250))
+    return {"take_contracts": take,
             "day_contracts": _num("EXEC_MAX_DAY_CONTRACTS", 1000),
             "day_premium_usd": _num("EXEC_MAX_DAY_PREMIUM_USD", 250_000)}
 
@@ -74,18 +78,23 @@ def live_connector():
     return conn
 
 
-def check_create(mode: str, qty: float, confirmed: bool) -> str | None:
-    """Why an order of this mode and size cannot be created, or None."""
+def check_create(mode: str, confirmed: bool) -> str | None:
+    """Why an order of this mode cannot be created, or None."""
     if mode not in VENUE_MODES:
         return None
     if mode == "live" and (reason := live_blocker()):
         return reason
     if not confirmed:
         return f"a {mode} order sends real orders to Deribit {'testnet' if mode == 'testnet' else 'production'}: confirm it first"
-    cap = caps()["order_contracts"]
-    if qty > cap:
-        return f"{qty:g} contracts is over the {cap:g} per-order cap for {mode} (EXEC_MAX_ORDER_CONTRACTS)"
     return None
+
+
+def take_size(mode: str, qty: float) -> tuple[float, str]:
+    """A take of qty contracts cut to the per-take cap, and why if cut."""
+    cap = caps()["take_contracts"]
+    if qty <= cap:
+        return qty, ""
+    return (cap // QTY_STEP) * QTY_STEP, f"{mode} per-take cap: {cap:g} contracts an IOC (EXEC_MAX_TAKE_CONTRACTS)"
 
 
 def day_start(now: float) -> float:

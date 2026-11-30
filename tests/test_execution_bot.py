@@ -712,9 +712,8 @@ def test_testnet_orders_need_a_testnet_key_and_production_stays_refused(tmp_path
         _margin_venue(monkeypatch)
         with pytest.raises(HTTPException, match="confirm it first"):
             await routes.create(mk("testnet", confirmed=False), req)
-        monkeypatch.setenv("EXEC_MAX_ORDER_CONTRACTS", "250")   # not whatever the local .env says
-        with pytest.raises(HTTPException, match="per-order cap"):
-            await routes.create(mk("testnet", qty=251), req)
+        monkeypatch.setenv("EXEC_MAX_TAKE_CONTRACTS", "250")    # caps each IOC, not the order: a leg goes whole
+        assert (await routes.create(mk("testnet", qty=1000), req))["order"]["qty"] == 1000
         assert (await routes.create(mk("testnet"), req))["order"]["mode"] == "testnet"
         with pytest.raises(HTTPException, match="EXEC_BOT_LIVE"):
             await routes.create(mk("live"), req)
@@ -804,6 +803,33 @@ def test_an_accepted_rfq_goes_into_the_cost_table_as_rfq_legs_and_starts_no_rest
     run(body)
 
 
+def test_rails_cut_each_take_to_the_per_take_cap(tmp_path, monkeypatch):
+    from plgo_options.execution import rails
+    run = _db(tmp_path, "take.db")
+    venue = _FakeVenue()
+    monkeypatch.setitem(bot.CONNECTORS, "testnet", lambda: venue)
+    monkeypatch.setattr(rails, "SLEEP", lambda _s: asyncio.sleep(0))
+    monkeypatch.setenv("EXEC_MAX_TAKE_CONTRACTS", "10")
+    monkeypatch.setenv("EXEC_MAX_DAY_CONTRACTS", "1000")
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(-3.0)}
+
+    async def off():
+        return False
+
+    async def body():
+        await store.create_order(NAME, "buy", 100, NOW + 12 * H, 0.5, 0.7, 0.9, 25, mode="testnet", now=NOW)
+        venue.fill = 10.0
+        out = await bot.run_tick(NOW + 60, books, off)
+        assert out["orders"][0]["action"] == "take" and venue.sent[-1].qty == 10
+        assert "per-take cap" in (await store.order_detail(out["orders"][0]["id"]))["ticks"][-1]["detail"]
+        monkeypatch.delenv("EXEC_MAX_TAKE_CONTRACTS")
+        monkeypatch.setenv("EXEC_MAX_ORDER_CONTRACTS", "7")             # the old name still works
+        assert rails.caps()["take_contracts"] == 7
+    run(body)
+
+
 def test_rails_cut_a_take_to_the_daily_cap_and_halt_the_mode_on_a_position_mismatch(tmp_path, monkeypatch):
     from plgo_options.execution import rails
     run = _db(tmp_path, "rails.db")
@@ -868,8 +894,8 @@ def test_live_needs_the_flag_production_settings_and_a_production_connector(monk
     monkeypatch.setattr(rails, "get_connector", lambda: type("C", (), {"testnet": True})())
     with pytest.raises(ConnectorError, match="on testnet"):
         rails.live_connector()
-    assert rails.check_create("live", 10, False) and rails.check_create("live", 10, True) is None
-    assert rails.check_create("paper", 10_000, False) is None
+    assert rails.check_create("live", False) and rails.check_create("live", True) is None
+    assert rails.check_create("paper", False) is None
 
 
 
