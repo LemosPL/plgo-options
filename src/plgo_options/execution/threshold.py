@@ -16,6 +16,14 @@ created to ``end_vp`` one hour before the deadline, then sits at ``hard_vp`` for
 final hour. It never goes above ``hard_vp``: whatever is still open at the deadline
 stays unfilled and is reported, rather than crossed at any price.
 
+Floor (TICK_FLOOR): in the final stretch the threshold in USD is never under the touch's taker
+fee plus one price step (Deribit's tick, 0.0001 ETH under 0.005 ETH, 0.0005 above), about the
+least a take can cost. Without it, a low-vega option (cheap wings, deep in the money) never fills:
+on 30 Nov 2026, 25DEC26 2400C at 0.002 ETH had 0.9 vol points = $0.26 against a $0.45 fee.
+Replayed (6-17 Nov, the 9 Nov order, 0.5/0.7/0.9): in the final stretch only, it fills 80-84%
+instead of 67-74% for $40-300 more all-in an order (<= 0.01 vp); always on, 80-89% filled, but
+it takes low-vega legs early at the floor and costs 1-5% more ($0.4-2.1k).
+
 Each pass (every 5 s) takes the top of the book only, when it costs <= the threshold:
 up to ``cap`` contracts, the remaining size and the size shown there, as one IOC limit
 order at that price; after a fill the option rests 2 minutes (execution/bot.py).
@@ -42,6 +50,14 @@ QTY_STEP = 1.0  # Deribit's minimum ETH option amount
 # Deribit's 08:00 UTC expiry thins the books daily (1.4 to 5.0); 10 Nov's rich call wing peaked
 # at 1.13 with the spline still sane, so it keeps trading.
 MAX_FIT_ERROR = 1.25
+# The threshold's floor in USD, the fee plus one tick at the touch: "always", "final" (in the final stretch
+# only) or "" (never). scripts/execution_replay.py --floors compares them.
+TICK_FLOOR = "final"
+
+
+def tick_eth(price_eth: float) -> float:
+    """Deribit's ETH option price step at this price."""
+    return 0.0005 if price_eth >= 0.005 else 0.0001
 
 
 @dataclass(frozen=True)
@@ -129,11 +145,14 @@ def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
         return Decision("no_book", th_vp, th, None, detail=f"no {'offer' if o.side == 'buy' else 'bid'}")
     costs = [(p, a, level_cost(o.side, p, S, fair["fair"])) for p, a in levels]
     best = costs[0][2]
+    if TICK_FLOOR == "always" or (TICK_FLOOR == "final" and now >= o.deadline_ts - final_stretch(o.created_ts, o.deadline_ts)):
+        p0 = levels[0][0]
+        th = max(th, deribit_option_fee_usd(S, p0 * S) + tick_eth(p0) * S)
     if not fair["inside"]:  # the spline extrapolates past its last strike: no fair value to trust
         return Decision("outside", th_vp, th, best, detail="strike outside the spline's quoted range")
     top, size, _ = costs[0]  # the top of the book only: never walk down the levels
     take = math.floor(min(o.cap, o.remaining, size) / qty_step + 1e-9) * qty_step
-    if best > th:
+    if best > th + 1e-9:   # a cost of exactly the floor (fee + one tick) takes
         return Decision("wait", th_vp, th, best,
                         detail=f"best ${best:.2f} > threshold ${th:.2f}")
     if take <= 0:

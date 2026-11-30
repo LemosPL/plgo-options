@@ -53,6 +53,8 @@ Without the deep ITM 2200 put (--drop 2200-P; its book is wide, it is what is le
 --finals (the hard limit's final stretch as a share of the order's life, 20 Nov 2026, same order): barely
 matters: at 2 h, 0.946 vp all-in with the final hour, 0.940 with 30 min, 0.937 with 12 min (fewer fills, more left
 over); at 24 h, 0.709 with the final hour, 0.695 with the last 6 h. Within the noise: the bot keeps the final hour.
+--floors (30 Nov 2026, same order, 0.5/0.7/0.9; threshold.TICK_FLOOR): the fee + one tick floor in the final hour
+only fills 80-84% instead of 67-74% at 2-24 h for $40-300 more all-in (<= 0.01 vp); always on, 80-89% but 1-5% more.
 """
 
 from __future__ import annotations
@@ -355,13 +357,14 @@ def ramps(steps, S, data, legs, a) -> None:
     print(f"\nlegs: {', '.join(f'{s} {q} {n[12:]}' for n, s, q in legs)} ({qty:,} contracts); cap {a.cap:g}, rest {a.cooldown:g} s; "
           f"windows every {a.every:g} h; steps with the spline off its quotes skipped, as the bot does")
     print("USD per window, mean (vol points per contract in brackets); all-in = fills vs spline + fees + the rest at the touch\n")
-    print(f"{'hours':>5} {'start/end/hard':>15} {'final':>6} {'windows':>7} {'filled':>7} {'all done':>8} {'took (h)':>8} "
+    print(f"{'hours':>5} {'start/end/hard':>15} {'floor':>6} {'final':>6} {'windows':>7} {'filled':>7} {'all done':>8} {'took (h)':>8} "
           f"{'fills+fee $':>12} {'rest at touch $':>15} {'all-in $':>10} {'all-in vp':>9} {'worst $':>9}")
     out = []
     finals = [float(x) for x in a.finals.split(",")] if a.finals else [threshold.FINAL_SHARE]
+    floors = [x if x != "never" else "" for x in a.floors.split(",")] if a.floors else [threshold.TICK_FLOOR]
     threshold.FINAL_HOUR = a.final_cap * H
-    for h, r, fs in ((h, r, fs) for h in hs for r in rs for fs in finals):
-        threshold.FINAL_SHARE = fs
+    for h, r, fs, fl in ((h, r, fs, fl) for h in hs for r in rs for fs in finals for fl in floors):
+        threshold.FINAL_SHARE, threshold.TICK_FLOOR = fs, fl
         windows = np.arange(t_first, steps[-1] - h * H, a.every * H)
         rows = []
         for t0 in windows:
@@ -369,7 +372,8 @@ def ramps(steps, S, data, legs, a) -> None:
             if run is None or run["cover"] < a.min_cover:
                 continue
             d = summarize(run, legs)
-            rows.append(d | {"t0": t0, "hours_window": h, "ramp": "/".join(f"{x:g}" for x in r), "final_share": fs})
+            rows.append(d | {"t0": t0, "hours_window": h, "ramp": "/".join(f"{x:g}" for x in r), "final_share": fs,
+                             "tick_floor": fl})
         d = pd.DataFrame(rows)
         if d.empty:
             continue
@@ -377,12 +381,12 @@ def ramps(steps, S, data, legs, a) -> None:
         # vol points: all-in USD over the order's contracts x their arrival vega (as the page's cost table)
         vp_allin = (allin / d.qty_vega).mean()
         fin = threshold.final_stretch(0, h * H) / 60
-        print(f"{h:>5g} {'/'.join(f'{x:g}' for x in r):>15} {fin:>5.0f}m {len(d):>7} {d.filled.mean():>7.1%} {d.all_done.mean():>8.0%} "
+        print(f"{h:>5g} {'/'.join(f'{x:g}' for x in r):>15} {fl or 'never':>6} {fin:>5.0f}m {len(d):>7} {d.filled.mean():>7.1%} {d.all_done.mean():>8.0%} "
               f"{d.hours.mean():>8.1f} {(d.usd_spline + d.usd_fee).mean():>12,.0f} {d.usd_finish.mean():>15,.0f} "
               f"{allin.mean():>10,.0f} {vp_allin:>9.3f} {allin.max():>9,.0f}", flush=True)
         out.append(d.assign(all_in=allin))
     f = CACHE / a.expiry / ((f"ramp_results_no_{a.drop.replace(',', '_')}" if a.drop else "ramp_results")
-                            + ("_finals" if a.finals else "") + ".csv")
+                            + ("_finals" if a.finals else "") + ("_floors" if a.floors else "") + ".csv")
     pd.concat(out).to_csv(f, index=False)
     print(f"\nper window: {f}")
 
@@ -407,6 +411,8 @@ def main() -> None:
     p.add_argument("--finals", help="final stretches for --ramps: shares of the order's life at the hard limit, "
                    "each capped at --final-cap hours, e.g. 1,0.25,0.1 (1 = the bot's final hour)")
     p.add_argument("--final-cap", type=float, default=1.0, help="hours, the longest final stretch")
+    p.add_argument("--floors", help="never,final,always: when the threshold's fee + one tick floor applies "
+                                    "(threshold.TICK_FLOOR)")
     p.add_argument("--drop", help="legs to leave out of the order, e.g. 2200-P (with their data)")
     a = p.parse_args()
     legs = LEGS

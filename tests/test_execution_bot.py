@@ -72,6 +72,25 @@ def test_decide_takes_the_top_of_book_only_up_to_its_size_and_the_cap():
     assert decide(_order(), NOW, fair, S, BookDepth(NAME, [], [])).action == "no_book"
 
 
+def test_the_threshold_never_drops_under_the_fee_plus_one_tick(monkeypatch):
+    from plgo_options.execution import threshold
+    # a cheap wing: 0.5 vol points x vega 0.3 = $0.15, under the fee alone
+    p0 = 0.002
+    fair = dict(fair=(p0 - 0.0001) * S, iv=0.7, vega=0.3, inside=True)          # the ask is one tick over fair
+    one = BookDepth(NAME, bids=[], asks=[(p0, 50)])
+    final = NOW + 11.5 * H                                                      # in the final hour
+    d = decide(_order(), final, fair, S, one)
+    assert d.action == "take" and d.theta_usd == pytest.approx(d.best_cost)     # floor = fee + one tick = the cost
+    assert decide(_order(), NOW, fair, S, one).action == "wait"                 # not during the ramp
+    two = BookDepth(NAME, bids=[], asks=[(p0 + 0.0001, 50)])                    # two ticks over: still waits
+    assert decide(_order(), final, fair, S, two).action == "wait"
+    assert threshold.tick_eth(0.002) == 0.0001 and threshold.tick_eth(0.02) == 0.0005
+    monkeypatch.setattr(threshold, "TICK_FLOOR", "always")
+    assert decide(_order(), NOW, fair, S, one).action == "take"
+    monkeypatch.setattr(threshold, "TICK_FLOOR", "")
+    assert decide(_order(), final, fair, S, one).action == "wait"                # without it, never
+
+
 def test_paper_ioc_walks_the_levels_each_at_its_own_price():
     book = BookDepth(NAME, bids=[], asks=[(0.040, 25), (0.041, 30), (0.045, 99)])
 
