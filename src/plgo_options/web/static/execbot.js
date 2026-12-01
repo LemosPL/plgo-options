@@ -306,7 +306,7 @@
 
   // An expiry whose spline is off its quotes (thin books): its prices are not to be trusted
   const warnBox = (ws) => (ws || []).map((w) => `<div style="border:1px solid var(--red);border-left-width:4px;border-radius:6px;
-      padding:.45rem .65rem;margin-bottom:.6rem;font-size:.78rem"><b style="color:var(--red)">Spline off its quotes</b> — ${esc(w.message)}</div>`).join("");
+      padding:.45rem .65rem;margin-bottom:.6rem;font-size:.78rem"><b style="color:var(--red)">${esc(w.title || "Spline off its quotes")}</b> — ${esc(w.message)}</div>`).join("");
 
   // ── review: an optimizer solution → orders ────────────────────
   function params() {

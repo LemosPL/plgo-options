@@ -292,6 +292,20 @@ def test_preview_prices_listed_legs_and_drops_the_rest(monkeypatch):
     assert leg["instrument"] == NAME and leg["qty"] == 40 and leg["now_qty"] == 30   # the first level
     assert 0.687 < leg["best_cost_usd"] < 0.5 * leg["vega"] and leg["best_cost_vp"] < 0.5
     assert "not listed" in out["skipped"][0]["reason"]
+    assert 0 < leg["delta"] < 1 and out["warnings"] == []      # 40 calls: well inside the delta band
+
+
+def test_the_review_warns_when_the_batch_leaves_delta_unhedged():
+    from plgo_options.execution.from_optimizer import delta_warning
+    put = dict(instrument="ETH-25DEC26-1700-P", side="sell", qty=500, delta=-0.45, F=1712.0)
+    call = dict(instrument="ETH-25DEC26-1800-C", side="buy", qty=500, delta=0.39, F=1712.0)
+    w = delta_warning([put, call], [])                         # +225 +195 = +420 ETH, ~$719k
+    assert w["delta_eth"] == pytest.approx(420.0) and "sell ~420 ETH" in w["message"]
+    perp = dict(instrument="ETH-PERPETUAL", side="sell", qty=400)
+    assert delta_warning([put, call], [perp]) is None           # 20 ETH left: inside the $150k band
+    w = delta_warning([put, call, dict(call, instrument="ETH-25DEC26-1900-C", delta=None)], [])
+    assert "ETH-25DEC26-1900-C" in w["message"]                 # a leg it could not price is named
+    assert delta_warning([dict(put, delta=None)], []) is None
 
 
 def test_batch_creates_the_valid_orders_and_lists_them_with_their_last_tick(tmp_path, monkeypatch):
@@ -641,14 +655,15 @@ def test_both_previews_warn_when_the_spline_is_off_its_quotes(monkeypatch):
         return {EXPIRY: _books(-3.0)}
 
     clean = asyncio.run(from_optimizer.preview(trades, listed_fn=listed, books_fn=books))
-    assert clean["warnings"] == [] and "off its quotes" not in clean["legs"][0]["note"]
+    spline = lambda out: [w for w in out["warnings"] if "expiry" in w]   # noqa: E731  (400 calls: the delta one too)
+    assert spline(clean) == [] and "off its quotes" not in clean["legs"][0]["note"]
     monkeypatch.setattr(from_optimizer, "fit_error", lambda q, smile: (2.0, 9.0))
     off = asyncio.run(from_optimizer.preview(trades, listed_fn=listed, books_fn=books))
-    (w,) = off["warnings"]
+    (w,) = spline(off)
     assert w["expiry"] == EXPIRY and w["rms"] == 2.0 and "not reliable" in w["message"]
     assert off["legs"][0]["note"].startswith("spline off its quotes")
     r = asyncio.run(rfq.preview_rfq(trades, listed_fn=listed, books_fn=books))
-    assert r["warnings"] == off["warnings"] and r["structures"][0]["fit_warning"] == w["message"]
+    assert r["warnings"] == spline(off) and r["structures"][0]["fit_warning"] == w["message"]
 
 
 class _FakeVenue:

@@ -11,7 +11,10 @@ the bot works alongside the options, keeping pace with their fills (perp.py).
 
 ``preview`` adds what the bot would see right now: whether the instrument is
 listed, the spline's fair value (every strike in the fit), the best cost at the touch
-in USD and vol points, and the starting threshold.
+in USD and vol points, and the starting threshold. It warns when the batch, perp
+included, leaves more than DELTA_WARN_USD of delta unhedged (the optimizer only adds a
+perp when its Delta rehedge box is ticked; 1 Dec 2026: a 500 x 500 risk reversal came
+with none, ~+420 ETH).
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from .threshold import MAX_FIT_ERROR, ThresholdOrder, decide
 API = "https://www.deribit.com/api/v2/public"
 CODE = re.compile(r"\d{1,2}[A-Z]{3}\d{2}")
 MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+DELTA_WARN_USD = 150_000.0  # the optimizer's default delta band (delta_band_usd)
 
 
 def expiry_code(t: dict) -> str | None:
@@ -148,7 +152,31 @@ async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5,
             leg["note"] = "spline off its quotes: the bot waits" + (f"; {leg['note']}" if leg.get("note") else "")
     for h in hedges:
         h.update(await _perp_now(h, perp_fn, bool(ok)))
+    if w := delta_warning(ok, hedges):
+        warnings.append(w)
     return {"legs": ok + hedges, "skipped": skipped, "asof": now, "warnings": warnings}
+
+
+def delta_warning(options: list[dict], hedges: list[dict]) -> dict | None:
+    """A warning when the options' delta (each leg's forward delta on the spline, contracts = ETH) net of
+    the perp legs is over DELTA_WARN_USD, or None. Legs with no delta (no book) are left out and named."""
+    sign = lambda x: 1.0 if x["side"] == "buy" else -1.0  # noqa: E731
+    priced = [x for x in options if x.get("delta") is not None]
+    if not priced:
+        return None
+    opt = sum(sign(x) * x["qty"] * x["delta"] for x in priced)
+    hedge = sum(sign(h) * h["qty"] for h in hedges)
+    net, F = opt + hedge, priced[0]["F"]
+    if abs(net) * F <= DELTA_WARN_USD:
+        return None
+    missing = [x["instrument"] for x in options if x.get("delta") is None]
+    side = "sell" if net > 0 else "buy"
+    return {"title": "Delta left unhedged",
+            "delta_eth": round(net, 1), "delta_usd": round(net * F), "limit_usd": DELTA_WARN_USD,
+            "message": f"the option legs add {opt:+,.0f} ETH of delta and the perp legs {hedge:+,.0f}: {net:+,.0f} ETH "
+                       f"(${abs(net) * F:,.0f}) is left unhedged, over the ${DELTA_WARN_USD:,.0f} band. Re-run the "
+                       f"optimizer with Delta rehedge ticked, or hedge by hand: {side} ~{abs(net):,.0f} ETH of perp."
+                       + (f" Not counted (no book): {', '.join(missing)}." if missing else "")}
 
 
 async def _perp_now(leg: dict, perp_fn, with_options: bool) -> dict:
@@ -224,8 +252,11 @@ def _price_now(leg: dict, books: list[dict], now: float, start_vp: float, fits: 
     depth = BookDepth(leg["instrument"], [tuple(x) for x in book.get("bids") or []],
                       [tuple(x) for x in book.get("asks") or []])
     d = decide(o, now, fair, book["estimated_delivery_price"], depth)
+    from .rfq import _fwd_delta  # rfq imports this module: import here, not at the top
     vg = fair["vega"]
+    K, cp = float(leg["instrument"].split("-")[2]), leg["instrument"].split("-")[3]
     return {"fair_usd": round(fair["fair"], 2), "iv": round(fair["iv"] * 100, 1), "vega": round(vg, 2),
+            "delta": round(_fwd_delta(q["F"], K, q["T"], fair["iv"], cp), 4), "F": q["F"],
             "best_cost_usd": None if d.best_cost is None else round(d.best_cost, 2),
             "best_cost_vp": None if d.best_cost is None or not vg else round(d.best_cost / vg, 2),
             "now_qty": d.qty, "note": "" if fair["inside"] else "outside the spline's strikes: the bot will not trade it"}
