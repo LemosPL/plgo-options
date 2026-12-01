@@ -1055,6 +1055,7 @@ def test_a_perp_hedge_keeps_pace_with_its_options_and_stops_at_their_share(tmp_p
     async def listed(name):
         return name == NAME
     monkeypatch.setattr(routes, "_listed", listed)
+    monkeypatch.setattr(routes.time, "time", lambda: NOW)   # the books are priced as of NOW, not the wall clock
     req = Request({"type": "http", "session": {}, "headers": []})
     shift = {"v": -3.0}
 
