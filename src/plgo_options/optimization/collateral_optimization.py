@@ -112,6 +112,7 @@ class CollateralOptimization:
         aggregate_collateral=None,
         pillar_anchor=None,
         deribit_margin=None,
+        c_fee_usd=None,
     ):
         n_spots = len(spot_ladder)
         n_candidates = len(candidates)
@@ -334,6 +335,13 @@ class CollateralOptimization:
                             box_fee_bps, getattr(candidates[j], "counterparty", ""), default=0.0,
                         )
                         c_trade_costs[j] += float(c_prices[j]) * float(box_fee_bp or 0.0) / 10_000.0
+
+        # An exchange's own fee per contract (c_fee_usd, one per candidate, its legs summed;
+        # optimizer_v3.exchange_fee_usd): paid on every fill whatever the structure, so it is
+        # added after the composite's net-vega discount, and only to the trading cost, never
+        # to the holding cost (c_costs), since holding a position pays no fee.
+        if c_fee_usd is not None:
+            c_trade_costs = c_trade_costs + np.asarray(c_fee_usd, dtype=float)
 
         # Saturate mu_factor so holding cost ≤ 1 × price × qty at any mu_factor.
         # effective_mu → 1 as mu_factor → ∞, so the LP never unwinds purely for collateral

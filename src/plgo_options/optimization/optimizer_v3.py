@@ -21,6 +21,7 @@ from .snapshot import load_snapshot_dict
 from .optimizer_utils import expiry_sort_key, safe_num, get_expiry_code, is_quarterly_expiry
 from .misc_utils import build_parametric_target_profile, load_target_profile_file
 from ..pricing.cpty_pricing import resolve_price as resolve_cpty_price
+from ..pricing.exchange_quotes import deribit_option_fee_usd
 
 import matplotlib.pyplot as plt
 
@@ -98,9 +99,11 @@ _NETTING_PCT_FALLBACK = 1.0
 
 # An exchange's real costs, measured rather than quoted, filled in for that exchange
 # whenever the caller's per-counterparty values leave it out. Deribit lists ETH options
-# only (no FIL). Measured 9 Nov 2026 on the paper execution bot's fills and the quote
-# recorder: each leg costs ~0.33 vol pts of half-spread plus ~0.26 of taker fee; the bot
-# crosses every leg on its own, so a structure gets no netting credit; a box crossed on
+# only (no FIL). bid_ask_vol_pts is the price paid over fair value only: the execution
+# bot's fills of 25 Nov-2 Dec 2026 paid 0.19-0.30 vol pts over the spline. The taker fee
+# is added per contract on top (exchange_fee_usd), because in vol points it varies by
+# strike: ~0.3 near the money, 0.6-0.9 on the cheap wings, where 12.5% of the price caps
+# it. The bot crosses every leg on its own, so a structure gets no netting credit; a box crossed on
 # screen costs ~125-163 bps of its notional, nearly all of it the two deep in-the-money legs'
 # spreads. A box goes by Block RFQ instead: market makers quote it as one structure near
 # rates, and the combo discount waives the cheaper side's fees (~$1.3 of the $2.55 a box
@@ -108,7 +111,7 @@ _NETTING_PCT_FALLBACK = 1.0
 # in-the-money roll unwind still crosses the screen, hence its own roll_fee_bps (~$11 on a
 # $690 option).
 EXCHANGE_COSTS_BY_ASSET: dict[str, dict[str, dict[str, float]]] = {
-    "ETH": {"Deribit": {"bid_ask_vol_pts": 0.6, "netting_pct": 0.0, "box_fee_bps": 40.0,
+    "ETH": {"Deribit": {"bid_ask_vol_pts": 0.3, "netting_pct": 0.0, "box_fee_bps": 40.0,
                         "roll_fee_bps": 160.0}},
 }
 
@@ -126,6 +129,19 @@ EXCHANGE_COSTS_BY_ASSET: dict[str, dict[str, dict[str, float]]] = {
 # available funds, or a share of them) already leaves out.
 DERIBIT = "deribit"
 DERIBIT_PERP_IM_PCT = 4.0
+
+
+def exchange_fee_usd(leg, spot: float) -> float:
+    """An exchange's own fee for one contract of ``leg``, USD: Deribit's option taker fee
+    (0.03% of the underlying, capped at 12.5% of the option's price); 0 for anyone else,
+    whose fee is in their price, and for a perp, costed in bps of notional. Also 0 for a leg
+    priced off Deribit's live book (buy_price_usd set): cpty_pricing's ask and bid already
+    carry the fee, so this is the fee of a leg on the mid vol surface only."""
+    if str(getattr(leg, "counterparty", "") or "").strip().lower() != DERIBIT or getattr(leg, "opt", "") not in ("C", "P"):
+        return 0.0
+    if getattr(leg, "buy_price_usd", None) is not None:
+        return 0.0
+    return deribit_option_fee_usd(float(spot), float(getattr(leg, "bs_price_usd", 0.0) or 0.0))
 
 
 def deribit_short_im_usd(opt: str, strike: float, spot: float, mark_usd: float) -> float:
@@ -212,7 +228,7 @@ def _bid_ask_cost_usd(qty, vega, counterparty, bid_ask_vol_pts):
     return abs(float(qty)) * abs(float(vega or 0.0)) * float(vp)
 
 
-def _structure_leg_costs_usd(legs, bid_ask_vol_pts, perp_cost_bps=None, netting_pct=None):
+def _structure_leg_costs_usd(legs, bid_ask_vol_pts, perp_cost_bps=None, netting_pct=None, spot=None):
     """Allocate one structure's (naked/spread/straddle/box/...) transaction
     cost across its legs, based on the structure's NET vega exposure rather
     than summing each leg's own |vega| independently. A dealer prices a
@@ -289,6 +305,11 @@ def _structure_leg_costs_usd(legs, bid_ask_vol_pts, perp_cost_bps=None, netting_
         leg, leg_qty = legs[i]
         vp_perp = CollateralOptimization._resolve(perp_cost_bps, leg.counterparty, default=_PERP_COST_BPS_FALLBACK)
         costs[i] = abs(float(leg_qty)) * float(leg.bs_price_usd or 0.0) * float(vp_perp) / 10_000.0
+
+    if spot is not None:   # an exchange's fee, per contract, as the LP charged it
+        for i in option_idx:
+            leg, leg_qty = legs[i]
+            costs[i] += abs(float(leg_qty)) * exchange_fee_usd(leg, spot)
 
     return costs
 
@@ -1986,6 +2007,10 @@ class OptimizerV3(BaseOptimizer):
             aggregate_collateral=agg_lp,
             pillar_anchor=pillar_anchor_rows,
             deribit_margin=dbt_lp,
+            c_fee_usd=np.array([
+                sum(exchange_fee_usd(leg, self.spot) for leg, _sign, _kind in self._candidate_trade_legs(c, 1))
+                for c in candidates
+            ]),
         )
         lp_result = lp.optimize(*lp_args, **lp_kwargs)
 
@@ -4064,6 +4089,7 @@ class OptimizerV3(BaseOptimizer):
             keys = [k for k, m in merged.items() if m["qty"] != 0]
             leg_costs = _structure_leg_costs_usd(
                 [(merged[k]["leg"], merged[k]["qty"]) for k in keys], bid_ask_vol_pts, perp_cost_bps, netting_pct,
+                spot=self.spot,
             )
             for k, cost in zip(keys, leg_costs):
                 result[k] = (merged[k]["qty"], cost)
