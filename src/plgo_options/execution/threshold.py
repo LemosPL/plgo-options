@@ -53,6 +53,16 @@ MAX_FIT_ERROR = 1.25
 # The threshold's floor in USD, the fee plus one tick at the touch: "always", "final" (in the final stretch
 # only) or "" (never). scripts/execution_replay.py --floors compares them.
 TICK_FLOOR = "final"
+# Following the market: the threshold is never under the MARKET_Q quantile of what the touch cost over the
+# last MARKET_LOOKBACK seconds (the bot's once-a-minute ticks, vol points), once it has MARKET_MIN of them,
+# and never over hard_vp. On a wide day the fixed ramp sits under the whole market and nothing fills until
+# the final hour (4 Dec 2026: 25DEC26 1500P/1550P/1600C, the touch 0.59-0.72 vp at its cheapest, median
+# 1.0, against a 0.5-0.6 limit); this takes the cheap end of that day's market instead. On a calm day the
+# quantile is under the ramp and nothing changes. MARKET_Q = 0 turns it off. Replayed (6-17 Nov, the 9 Nov
+# order, scripts/execution_replay.py --markets): 0.10 is $105 (2 h) and $512 (6 h) cheaper all-in per window.
+MARKET_Q = 0.10
+MARKET_LOOKBACK = 3600.0
+MARKET_MIN = 20
 
 
 def tick_eth(price_eth: float) -> float:
@@ -106,13 +116,26 @@ def final_stretch(created_ts: float, deadline_ts: float) -> float:
     return min(FINAL_HOUR, FINAL_SHARE * max(deadline_ts - created_ts, 0.0))
 
 
-def threshold_vp(o: ThresholdOrder, now: float) -> float:
-    """start_vp at creation, linear to end_vp at the final stretch, hard_vp in it (final_stretch)."""
+def market_vp(costs_vp, q: float | None = None) -> float | None:
+    """The MARKET_Q quantile of the touch's recent costs (vol points), None with fewer than MARKET_MIN or q = 0."""
+    q = MARKET_Q if q is None else q
+    xs = sorted(x for x in costs_vp if x is not None and math.isfinite(x))
+    if q <= 0 or len(xs) < MARKET_MIN:
+        return None
+    pos = q * (len(xs) - 1)
+    lo = math.floor(pos)
+    return xs[lo] + (xs[min(lo + 1, len(xs) - 1)] - xs[lo]) * (pos - lo)
+
+
+def threshold_vp(o: ThresholdOrder, now: float, market: float | None = None) -> float:
+    """start_vp at creation, linear to end_vp at the final stretch, hard_vp in it (final_stretch);
+    raised to ``market`` (market_vp) when that is higher, never over hard_vp."""
     ramp_end = o.deadline_ts - final_stretch(o.created_ts, o.deadline_ts)
     if now >= ramp_end:
         return o.hard_vp
     span = max(ramp_end - o.created_ts, 1.0)
-    return o.start_vp + (o.end_vp - o.start_vp) * min(max((now - o.created_ts) / span, 0.0), 1.0)
+    th = o.start_vp + (o.end_vp - o.start_vp) * min(max((now - o.created_ts) / span, 0.0), 1.0)
+    return th if market is None else max(th, min(market, o.hard_vp))
 
 
 def level_cost(side: Side, price_eth: float, S: float, fair_usd: float) -> float:
@@ -135,9 +158,9 @@ class Decision:
 
 
 def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
-           qty_step: float = QTY_STEP) -> Decision:
-    """What to take on this pass. ``fair`` is smile_fit.spline_fair's dict."""
-    th_vp = threshold_vp(o, now)
+           qty_step: float = QTY_STEP, market: float | None = None) -> Decision:
+    """What to take on this pass. ``fair`` is smile_fit.spline_fair's dict; ``market`` is market_vp's."""
+    th_vp = threshold_vp(o, now, market)
     th = th_vp * fair["vega"]
     levels = book.asks if o.side == "buy" else book.bids
     levels = [(p, a) for p, a in levels if p and a and a > 0]

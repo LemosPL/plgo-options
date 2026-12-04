@@ -378,6 +378,21 @@ async def last_fill_ts(instruments: list[str]) -> dict[str, float]:
     return {r["instrument"]: r["ts"] for r in await cur.fetchall()}
 
 
+async def recent_costs(order_ids: list[int], since: float) -> dict[int, list[float]]:
+    """{order id: the touch's cost in vol points on each recorded tick since ``since``} (threshold.market_vp)."""
+    if not order_ids:
+        return {}
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT order_id, best_cost / vega AS vp FROM exec_ticks WHERE ts >= ? AND best_cost IS NOT NULL AND vega > 0"
+        f" AND action IN ('wait', 'take') AND order_id IN ({','.join('?' * len(order_ids))}) ORDER BY ts",
+        (since, *order_ids))
+    out: dict[int, list[float]] = {}
+    for r in await cur.fetchall():
+        out.setdefault(r["order_id"], []).append(r["vp"])
+    return out
+
+
 async def order_detail(oid: int, ticks: int = 2000) -> dict[str, Any] | None:
     o = await get_order(oid)
     if o is None:

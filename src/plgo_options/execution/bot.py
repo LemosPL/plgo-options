@@ -62,7 +62,7 @@ from . import leftovers, markouts, perp, rails, store
 from .models import BookDepth, BookTop, OrderIntent, OrderStatus
 from .deribit import ConnectorError, testnet_connector
 from .paper import PaperConnector, deribit_option_fee
-from .threshold import MAX_FIT_ERROR, QTY_STEP, ThresholdOrder, decide
+from .threshold import MARKET_LOOKBACK, MAX_FIT_ERROR, QTY_STEP, ThresholdOrder, decide, market_vp
 
 LOCK, LOCK_TTL = "exec_tick", 120.0
 PERIOD, SPAN = 5.0, 55.0   # a pass every 5 s, for 55 s of each scheduler minute
@@ -174,14 +174,15 @@ async def _tick(o: ThresholdOrder, now: float, action: str, record: bool, **kw) 
         await store.add_tick(o.id, now, action, **kw)
 
 
-async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool) -> dict[str, Any]:
+async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool,
+                market: float | None = None) -> dict[str, Any]:
     if isinstance(priced, str):
         await _tick(o, now, "no_book", record, detail=priced)
         return {"id": o.id, "action": "no_book", "detail": priced}
     fair, book = priced
     S = book["estimated_delivery_price"]
     depth = _depth(book)
-    d = decide(o, now, fair, S, depth)
+    d = decide(o, now, fair, S, depth, market=market)
     ctx = dict(theta_vp=d.theta_vp, theta_usd=d.theta_usd, best_cost=d.best_cost, fair_usd=fair["fair"],
                iv=fair["iv"], vega=fair["vega"], S=S)
     if d.action != "take":
@@ -371,6 +372,7 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
             out["orders"].append({"id": o.id, "action": "no_book", "detail": detail})
         return
     out["books_secs"] = round(time.time() - t0, 2)
+    seen = await store.recent_costs([o.id for o in active], now - MARKET_LOOKBACK)  # threshold.market_vp
     for e, orders in by_exp.items():
         try:
             priced = await asyncio.to_thread(_price, e, books.get(e, []), orders, now)
@@ -382,7 +384,7 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
                 out["orders"].append({"id": o.id, "action": "cooldown"})
                 continue
             try:
-                r = await _work(o, priced[o.id], now, record)
+                r = await _work(o, priced[o.id], now, record, market_vp(seen.get(o.id, [])))
             except Exception as ex:  # one bad order must not stop the others
                 await store.add_tick(o.id, now, "error", detail=f"{type(ex).__name__}: {ex}")
                 r = {"id": o.id, "action": "error", "detail": str(ex)}

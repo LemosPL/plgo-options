@@ -43,6 +43,24 @@ def test_threshold_ramps_to_the_end_an_hour_early_then_holds_the_hard_limit():
     assert threshold_vp(o, NOW + 11 * H) == threshold_vp(o, NOW + 13 * H) == 0.9   # never above hard_vp
 
 
+def test_threshold_follows_the_market_up_to_the_hard_limit(monkeypatch):
+    from plgo_options.execution import threshold
+    o = _order()
+    assert threshold.market_vp([1.0] * 19) is None                        # too few ticks yet
+    wide = [0.8 + 0.01 * k for k in range(60)]                           # a wide day: 0.80-1.39 vp
+    m = threshold.market_vp(wide)
+    assert m == pytest.approx(0.859, abs=1e-3)                           # its cheapest 10%
+    assert threshold_vp(o, NOW, m) == pytest.approx(m)                   # raised from 0.5
+    assert threshold_vp(o, NOW, 0.3) == pytest.approx(0.5)               # a calm day: the ramp as before
+    assert threshold_vp(o, NOW, 2.0) == 0.9                              # never over hard_vp
+    fair = dict(fair=100.0, iv=0.5, vega=4.0, inside=True)
+    book = BookDepth(NAME, bids=[], asks=[(102.5 / S, 10)])              # costs 2.5 + the fee = 0.80 vp
+    assert decide(o, NOW, fair, S, book).action == "wait"
+    assert decide(o, NOW, fair, S, book, market=0.85).action == "take"
+    monkeypatch.setattr(threshold, "MARKET_Q", 0.0)
+    assert threshold.market_vp(wide) is None                             # off
+
+
 def test_final_stretch_is_a_share_of_the_order_capped_at_the_hour(monkeypatch):
     from plgo_options.execution import threshold
     assert threshold.final_stretch(NOW, NOW + 2 * H) == H                 # the default: the final hour

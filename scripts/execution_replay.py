@@ -55,6 +55,10 @@ matters: at 2 h, 0.946 vp all-in with the final hour, 0.940 with 30 min, 0.937 w
 over); at 24 h, 0.709 with the final hour, 0.695 with the last 6 h. Within the noise: the bot keeps the final hour.
 --floors (30 Nov 2026, same order, 0.5/0.7/0.9; threshold.TICK_FLOOR): the fee + one tick floor in the final hour
 only fills 80-84% instead of 67-74% at 2-24 h for $40-300 more all-in (<= 0.01 vp); always on, 80-89% but 1-5% more.
+--markets (4 Dec 2026, same order, 0.5/0.7/0.9, windows every hour; threshold.MARKET_Q): the threshold never under the
+last hour's 10% cheapest touch is $105 cheaper all-in per window at 2 h (s.e. $21, 1.178 -> 1.174 vp) and $512 at 6 h
+(s.e. $161, 1.161 -> 1.138 vp); the 25% quantile, $139 at 2 h but only $47 (s.e. $209) at 6 h. These calm weeks
+rarely sit above the ramp: the case for it is a wide day (4 Dec: nothing filled under 0.5-0.6 vp for 3 hours).
 """
 
 from __future__ import annotations
@@ -229,7 +233,7 @@ def load(expiry: str) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
 
 # ---------- step 2: work the orders ----------
 def work(steps, S, data, legs, t0: float, hours: float, start_vp: float, end_vp: float,
-         hard_vp: float, cap: float, cooldown: float = COOLDOWN) -> dict | None:
+         hard_vp: float, cap: float, cooldown: float = COOLDOWN, market_q: float = 0.0) -> dict | None:
     """One window from t0: the fills of each leg, and the arrival fair values.
 
     What a take consumed stays consumed while the recorded quote is unchanged (same price and
@@ -251,10 +255,24 @@ def work(steps, S, data, legs, t0: float, hours: float, start_vp: float, end_vp:
     taken: list[tuple | None] = [None] * len(legs)   # (price, recorded size, contracts we took)
     fills: list[dict] = []
     done_ts = [None] * len(legs)
+    # threshold.MARKET_*: the touch's cost sampled once a minute (the bot's recorded ticks), its quantile
+    seen: list[list[tuple[float, float]]] = [[] for _ in legs]
+    market: list[float | None] = [None] * len(legs)
+    next_sample = t0
     for j in range(j0, j1):
         if not np.isfinite(S[j]):
             continue
         t = float(steps[j])
+        if market_q > 0 and t >= next_sample:
+            next_sample = t + 60.0
+            for i, o in enumerate(orders):
+                px = data["ask"][j, i] if o.side == "buy" else data["bid"][j, i]
+                if o.remaining <= 0 or not np.isfinite(px) or not np.isfinite(data["fair"][j, i]):
+                    continue
+                seen[i].append((t, threshold.level_cost(o.side, float(px), float(S[j]), float(data["fair"][j, i]))
+                                / float(data["vega"][j, i])))
+                seen[i] = [x for x in seen[i] if x[0] > t - threshold.MARKET_LOOKBACK]
+                market[i] = threshold.market_vp([c for _, c in seen[i]], market_q)
         for i, o in enumerate(orders):
             if o.remaining <= 0 or t - last_fill[i] < cooldown or not np.isfinite(data["fair"][j, i]):
                 continue
@@ -272,7 +290,7 @@ def work(steps, S, data, legs, t0: float, hours: float, start_vp: float, end_vp:
                 bsz = left
             bids = [(bid, bsz)] if np.isfinite(bid) and bsz > 0 else []
             asks = [(ask, asz)] if np.isfinite(ask) and asz > 0 else []
-            d = decide(o, t, fair, float(S[j]), BookDepth(o.instrument, bids, asks, None, t))
+            d = decide(o, t, fair, float(S[j]), BookDepth(o.instrument, bids, asks, None, t), market=market[i])
             if d.action != "take":
                 continue
             usd = d.limit_price * S[j]
@@ -357,23 +375,24 @@ def ramps(steps, S, data, legs, a) -> None:
     print(f"\nlegs: {', '.join(f'{s} {q} {n[12:]}' for n, s, q in legs)} ({qty:,} contracts); cap {a.cap:g}, rest {a.cooldown:g} s; "
           f"windows every {a.every:g} h; steps with the spline off its quotes skipped, as the bot does")
     print("USD per window, mean (vol points per contract in brackets); all-in = fills vs spline + fees + the rest at the touch\n")
-    print(f"{'hours':>5} {'start/end/hard':>15} {'floor':>6} {'final':>6} {'windows':>7} {'filled':>7} {'all done':>8} {'took (h)':>8} "
+    print(f"{'hours':>5} {'start/end/hard':>15} {'floor':>6} {'final':>6} {'mkt q':>5} {'windows':>7} {'filled':>7} {'all done':>8} {'took (h)':>8} "
           f"{'fills+fee $':>12} {'rest at touch $':>15} {'all-in $':>10} {'all-in vp':>9} {'worst $':>9}")
     out = []
     finals = [float(x) for x in a.finals.split(",")] if a.finals else [threshold.FINAL_SHARE]
     floors = [x if x != "never" else "" for x in a.floors.split(",")] if a.floors else [threshold.TICK_FLOOR]
+    markets = [float(x) for x in a.markets.split(",")] if a.markets else [0.0]
     threshold.FINAL_HOUR = a.final_cap * H
-    for h, r, fs, fl in ((h, r, fs, fl) for h in hs for r in rs for fs in finals for fl in floors):
+    for h, r, fs, fl, mq in ((h, r, fs, fl, mq) for h in hs for r in rs for fs in finals for fl in floors for mq in markets):
         threshold.FINAL_SHARE, threshold.TICK_FLOOR = fs, fl
         windows = np.arange(t_first, steps[-1] - h * H, a.every * H)
         rows = []
         for t0 in windows:
-            run = work(steps, S, data, legs, float(t0), h, r[0], r[1], r[2], a.cap, a.cooldown)
+            run = work(steps, S, data, legs, float(t0), h, r[0], r[1], r[2], a.cap, a.cooldown, mq)
             if run is None or run["cover"] < a.min_cover:
                 continue
             d = summarize(run, legs)
             rows.append(d | {"t0": t0, "hours_window": h, "ramp": "/".join(f"{x:g}" for x in r), "final_share": fs,
-                             "tick_floor": fl})
+                             "tick_floor": fl, "market_q": mq})
         d = pd.DataFrame(rows)
         if d.empty:
             continue
@@ -381,12 +400,12 @@ def ramps(steps, S, data, legs, a) -> None:
         # vol points: all-in USD over the order's contracts x their arrival vega (as the page's cost table)
         vp_allin = (allin / d.qty_vega).mean()
         fin = threshold.final_stretch(0, h * H) / 60
-        print(f"{h:>5g} {'/'.join(f'{x:g}' for x in r):>15} {fl or 'never':>6} {fin:>5.0f}m {len(d):>7} {d.filled.mean():>7.1%} {d.all_done.mean():>8.0%} "
+        print(f"{h:>5g} {'/'.join(f'{x:g}' for x in r):>15} {fl or 'never':>6} {fin:>5.0f}m {mq:>5g} {len(d):>7} {d.filled.mean():>7.1%} {d.all_done.mean():>8.0%} "
               f"{d.hours.mean():>8.1f} {(d.usd_spline + d.usd_fee).mean():>12,.0f} {d.usd_finish.mean():>15,.0f} "
               f"{allin.mean():>10,.0f} {vp_allin:>9.3f} {allin.max():>9,.0f}", flush=True)
         out.append(d.assign(all_in=allin))
     f = CACHE / a.expiry / ((f"ramp_results_no_{a.drop.replace(',', '_')}" if a.drop else "ramp_results")
-                            + ("_finals" if a.finals else "") + ("_floors" if a.floors else "") + ".csv")
+                            + ("_finals" if a.finals else "") + ("_floors" if a.floors else "") + ("_markets" if a.markets else "") + ".csv")
     pd.concat(out).to_csv(f, index=False)
     print(f"\nper window: {f}")
 
@@ -413,6 +432,8 @@ def main() -> None:
     p.add_argument("--final-cap", type=float, default=1.0, help="hours, the longest final stretch")
     p.add_argument("--floors", help="never,final,always: when the threshold's fee + one tick floor applies "
                                     "(threshold.TICK_FLOOR)")
+    p.add_argument("--markets", help="quantiles for threshold.MARKET_Q (0: off), e.g. 0,0.1,0.25: the threshold "
+                   "never under that quantile of the touch's cost over the last hour")
     p.add_argument("--drop", help="legs to leave out of the order, e.g. 2200-P (with their data)")
     a = p.parse_args()
     legs = LEGS
