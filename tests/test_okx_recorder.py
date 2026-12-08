@@ -37,7 +37,7 @@ def test_rows_of_both_venues_share_expiry_strike_and_units():
     assert p["bid"] is None and p["bid_amount"] is None  # no bid, not a zero bid
     assert next(r for r in d if r["cp"] == "C")["forward"] == 2000.0
     c = next(r for r in o if r["cp"] == "C")
-    assert (c["strike"], c["ask"], c["ask_amount"], c["forward"]) == (2000.0, 0.051, 400.0, 2001.5)
+    assert (c["strike"], c["ask"], c["ask_amount"], c["forward"]) == (2000.0, 0.051, 40.0, 2001.5)  # 400 x 0.1 ETH
     assert abs(c["mark_iv"] - 69.0) < 1e-9
     assert set(d[0]) == set(rec.COLUMNS)
 

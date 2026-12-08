@@ -15,8 +15,10 @@ One tick (Cloud Scheduler: POST /api/okx-recorder/tick every 5 minutes):
         venue, expiry, strike, cp, bid, bid_amount, ask, ask_amount, mark_iv, forward,
         ts_ms, recv_ms
 
-Prices are in ETH on both venues (coin-quoted options), amounts in ETH (one contract
-is 1 ETH on both), mark_iv in %, forward in USD. ts_ms is the venue's clock, recv_ms
+Prices are in ETH per 1 ETH of underlying on both venues (coin-quoted options), amounts
+in ETH: a Deribit contract is 1 ETH, an OKX one 0.1 ETH (ctVal 1 x ctMult 0.1), so OKX's
+sizes are converted. Files written before 8 Dec 2026 13:30 UTC were rewritten the same
+way. mark_iv in %, forward in USD. ts_ms is the venue's clock, recv_ms
 ours. ~260 rows, a few KB gzipped, per tick: ~2 MB a day at one tick per 5 minutes.
 Public endpoints only, no API key; nothing here places an order.
 """
@@ -41,6 +43,7 @@ from .smile_recorder import API as DERIBIT_API, quarterlies
 
 OKX_API = "https://www.okx.com/api/v5"
 OKX_FAMILY = "ETH-USD"
+OKX_CONTRACT_ETH = 0.1  # ETH-USD option: ctVal 1 x ctMult 0.1 (public/instruments)
 COLUMNS = ["venue", "expiry", "strike", "cp", "bid", "bid_amount", "ask", "ask_amount",
            "mark_iv", "forward", "ts_ms", "recv_ms"]
 
@@ -62,6 +65,12 @@ def _num(x) -> float | None:
     except (TypeError, ValueError):
         return None
     return v or None
+
+
+def _eth(contracts) -> float | None:
+    """An OKX size in contracts -> ETH."""
+    n = _num(contracts)
+    return None if n is None else round(n * OKX_CONTRACT_ETH, 6)
 
 
 def deribit_rows(quotes: dict[str, dict], summary: list[dict], recv_ms: int) -> list[dict]:
@@ -92,8 +101,8 @@ def okx_rows(day: str, tickers: list[dict], summary: list[dict], recv_ms: int) -
         s = summ.get(t["instId"], {})
         mv = _num(s.get("markVol"))
         out.append({"venue": "okx", "expiry": day, "strike": float(parts[3]), "cp": parts[4],
-                    "bid": _num(t.get("bidPx")), "bid_amount": _num(t.get("bidSz")),
-                    "ask": _num(t.get("askPx")), "ask_amount": _num(t.get("askSz")),
+                    "bid": _num(t.get("bidPx")), "bid_amount": _eth(t.get("bidSz")),
+                    "ask": _num(t.get("askPx")), "ask_amount": _eth(t.get("askSz")),
                     "mark_iv": mv * 100 if mv else None, "forward": _num(s.get("fwdPx")),
                     "ts_ms": int(t["ts"]) if t.get("ts") else None, "recv_ms": recv_ms})
     return out
