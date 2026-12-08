@@ -22,8 +22,8 @@ def test_defaults_give_deribit_its_cost_and_everyone_else_theirs():
 
 def test_the_page_values_win_and_fil_has_no_deribit():
     ui = {"Flowdesk": 3.0}                                                # Deribit not on the page
-    assert _with_exchange_costs(ui, 5.0, "bid_ask_vol_pts", "ETH") == {"Deribit": 0.3, "Flowdesk": 3.0}
-    assert _with_exchange_costs({"Deribit": 1.0}, 5.0, "bid_ask_vol_pts", "ETH") == {"Deribit": 1.0}
+    assert _with_exchange_costs(ui, 5.0, "bid_ask_vol_pts", "ETH") == {"Deribit": 0.3, "OKX": 0.3, "Flowdesk": 3.0}
+    assert _with_exchange_costs({"Deribit": 1.0}, 5.0, "bid_ask_vol_pts", "ETH") == {"Deribit": 1.0, "OKX": 0.3}
     assert _with_exchange_costs(2.0, 5.0, "bid_ask_vol_pts", "ETH") == 2.0     # a scalar: everyone
     assert _with_exchange_costs(None, 40.0, "bid_ask_vol_pts", "FIL") == 40.0
 

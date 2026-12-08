@@ -2643,11 +2643,13 @@ function optv2PopulateCounterparties() {
       .map(p => (p.counterparty || "").trim())
       .filter(Boolean)
   )].sort();
-  // Deribit is offered for ETH even with nothing held there: the run prices its
-  // legs off the live Deribit book (pricing/exchange_quotes.py). Pick it next to
-  // the held counterparties - ALL means "the ones we already hold".
-  if (currentAsset === "ETH" && !counterparties.some(c => c.toLowerCase() === "deribit")) {
-    counterparties.push("Deribit");
+  // The exchanges (Deribit, OKX) are offered for ETH even with nothing held there: the
+  // run prices their legs off each one's live book (pricing/exchange_quotes.py). Pick
+  // them next to the held counterparties - ALL means "the ones we already hold".
+  for (const ex of OPT_EXCHANGES) {
+    if (currentAsset === "ETH" && !counterparties.some(c => c.toLowerCase() === ex.toLowerCase())) {
+      counterparties.push(ex);
+    }
   }
 
   console.log("[OPT-FE] counterparties:", counterparties);
@@ -11648,6 +11650,7 @@ document.getElementById("btn-run-optv2").addEventListener("click", async () => {
       carry_horizon_days: parseFloat(document.getElementById("optv2-carry-horizon-days")?.value || "30"),
       max_carry_usd: maxCarry,
       deribit_margin_usd: optNumOrNull("optv2-deribit-margin"),
+      okx_margin_usd: optNumOrNull("optv2-okx-margin"),
       survive_drop_pct: surviveDrop,
       pillar_anchor: document.getElementById("optv2-pillar-anchor")?.checked || false,
       anchor_pillar: document.getElementById("optv2-anchor-pillar")?.value || "t90",
@@ -11919,6 +11922,7 @@ function optv2RenderResult(data) {
   document.getElementById("optv2-sum-cash-shift").textContent =
     (cash >= 0 ? "+$" : "-$") + optv2Fmt(Math.abs(cash), 0);
   optRenderDeribitMargin(data, "optv2-deribit-margin-used");
+  optRenderDeribitMargin(data, "optv2-okx-margin-used", "okx_margin", "OKX");
   // Carry (theta run-rate over the horizon), before → after; green when it fell.
   const carry = data.carry;
   const $carry = document.getElementById("optv2-sum-carry");
@@ -12503,7 +12507,7 @@ function optv3PopulateCounterparties() {
 // DEFAULT_BID_ASK_VOL_PTS_BY_ASSET so the inputs seed with the same fallback.
 const OPT_DEFAULT_VOL_PTS = { ETH: 5, FIL: 40 };
 function optDefaultVolPts(asset, cpty) {
-  if (asset === "ETH" && cpty === OPT_DERIBIT) return OPT_DERIBIT_ETH_COSTS.volPts;
+  if (asset === "ETH" && OPT_EXCHANGE_ETH_COSTS[cpty]) return OPT_EXCHANGE_ETH_COSTS[cpty].volPts;
   const a = OPT_DEFAULT_VOL_PTS[asset];
   if (a == null) return 0.75;
   if (typeof a === "number") return a;
@@ -12517,13 +12521,20 @@ function optDefaultVolPts(asset, cpty) {
 // netting, the bot crosses each leg on its own; a box by Block RFQ ~0.4% of notional.
 const OPT_DERIBIT = "Deribit";
 const OPT_DERIBIT_ETH_COSTS = { volPts: 0.3, nettingPct: 0, boxFeePct: 0.4 };  // box by Block RFQ
+// OKX (ETH-USD options): offered beside Deribit, priced off its own live book. Deribit's
+// measured costs until OKX fills measure its own; no Block RFQ path for OKX, so a box
+// crosses the screen (~1.6%, the engine's 160 bps).
+const OPT_OKX = "OKX";
+const OPT_EXCHANGE_ETH_COSTS = { [OPT_DERIBIT]: OPT_DERIBIT_ETH_COSTS,
+                                 [OPT_OKX]: { volPts: 0.3, nettingPct: 0, boxFeePct: 1.6 } };
+const OPT_EXCHANGES = [OPT_DERIBIT, OPT_OKX];
 
-// The counterparties a cost input list shows: the loaded book's, plus Deribit on
-// Optimizer v2 for ETH.
+// The counterparties a cost input list shows: the loaded book's, plus the exchanges
+// (Deribit, OKX) on Optimizer v2 for ETH.
 function optCostCptys(listId, data) {
   const cps = new Set(((data && data.positions) || []).map(p => p.counterparty).filter(Boolean));
   const asset = (typeof currentAsset !== "undefined" && currentAsset) ? currentAsset : "ETH";
-  if (asset === "ETH" && listId.startsWith("optv2-")) cps.add(OPT_DERIBIT);
+  if (asset === "ETH" && listId.startsWith("optv2-")) OPT_EXCHANGES.forEach(ex => cps.add(ex));
   return [...cps].sort();
 }
 
@@ -12609,7 +12620,7 @@ function optRenderBoxFee(listId, data) {
   const prev = {};
   box.querySelectorAll(".opt-boxfee-input").forEach(i => { prev[i.dataset.cpty] = i.value; });
   box.innerHTML = cps.length ? cps.map(cp => {
-    const v = prev[cp] != null ? prev[cp] : cp === OPT_DERIBIT ? OPT_DERIBIT_ETH_COSTS.boxFeePct : 1;
+    const v = prev[cp] != null ? prev[cp] : OPT_EXCHANGE_ETH_COSTS[cp] ? OPT_EXCHANGE_ETH_COSTS[cp].boxFeePct : 1;
     return `<div class="optv3-field"><label>${cp}<input type="number" class="opt-boxfee-input" data-cpty="${cp}" value="${v}" step="0.1" min="0" style="width:5rem"></label></div>`;
   }).join("") : '<p class="optv3-hint" style="margin:0">No counterparties in the loaded book.</p>';
 }
@@ -12638,7 +12649,7 @@ function optBoxFeeDict(listId) {
 // as of writing).
 const OPT_DEFAULT_NETTING_PCT = { KeyRock: 100 };
 function optDefaultNettingPct(cpty) {
-  if (cpty === OPT_DERIBIT) return OPT_DERIBIT_ETH_COSTS.nettingPct;  // listed for ETH only
+  if (OPT_EXCHANGE_ETH_COSTS[cpty]) return OPT_EXCHANGE_ETH_COSTS[cpty].nettingPct;  // listed for ETH only
   return OPT_DEFAULT_NETTING_PCT[cpty] != null ? OPT_DEFAULT_NETTING_PCT[cpty] : 100;
 }
 
@@ -15232,15 +15243,16 @@ function optNumOrNull(id) {
   return raw === "" || raw === undefined ? null : parseFloat(raw);
 }
 
-// Initial margin the run's final trades add at Deribit, next to its limit input.
-function optRenderDeribitMargin(data, spanId) {
+// Initial margin the run's final trades add at one exchange (Deribit by default; OKX
+// with key "okx_margin"), next to its limit input.
+function optRenderDeribitMargin(data, spanId, key = "deribit_margin", venue = "Deribit") {
   const $s = document.getElementById(spanId);
   if (!$s) return;
-  const m = data.deribit_margin;
+  const m = data[key];
   if (!m) { $s.textContent = ""; $s.title = ""; return; }
   $s.textContent = `uses ~$${optv2Fmt(m.total_usd, 0)}`;
   $s.style.color = m.total_usd > m.limit_usd * 1.005 + 1 ? "var(--red)" : "";
-  $s.title = `Initial margin the final trades add at Deribit, of the $${optv2Fmt(m.limit_usd, 0)} limit:\n` +
+  $s.title = `Initial margin the final trades add at ${venue}, of the $${optv2Fmt(m.limit_usd, 0)} limit:\n` +
     `short options $${optv2Fmt(m.short_usd, 0)}\nnew longs' premium $${optv2Fmt(m.premium_usd, 0)}\n` +
     `perp (${optv2Fmt(m.perp_im_pct, 0)}% of notional) $${optv2Fmt(m.perp_usd, 0)}` +
     (m.box_usd ? `\nof which the box neutralizer's box $${optv2Fmt(m.box_usd, 0)} (not in the LP's limit)` : "") +
@@ -15249,6 +15261,7 @@ function optRenderDeribitMargin(data, spanId) {
 
 function optv4RenderCarryAndSurvival(data) {
   optRenderDeribitMargin(data, "optv4-deribit-margin-used");
+  optRenderDeribitMargin(data, "optv4-okx-margin-used", "okx_margin", "OKX");
   const carry = data.carry;
   const $carry = document.getElementById("optv4-sum-carry");
   if ($carry) {
@@ -17026,6 +17039,7 @@ document.getElementById("btn-run-optv4")?.addEventListener("click", async () => 
       carry_horizon_days: parseFloat(document.getElementById("optv4-carry-horizon-days")?.value || "30"),
       max_carry_usd: maxCarry,
       deribit_margin_usd: optNumOrNull("optv4-deribit-margin"),
+      okx_margin_usd: optNumOrNull("optv4-okx-margin"),
       survive_drop_pct: surviveDrop,
       co_move_beta: Math.max(parseFloat(document.getElementById("optv4-co-move-beta")?.value || "0") || 0, 0),
       pillar_anchor: document.getElementById("optv4-pillar-anchor")?.checked || false,

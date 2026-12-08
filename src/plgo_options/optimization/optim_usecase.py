@@ -156,6 +156,8 @@ class OptimizerRunParams:
     # Deribit margin (see optimizer_v3.deribit_margin_used): the most initial margin,
     # USD, this run's Deribit legs may add. None = no limit.
     deribit_margin_usd: float | None = None
+    # OKX margin: the same for this run's OKX legs (a separate account). None = no limit.
+    okx_margin_usd: float | None = None
     # Carry Lean (0-1): carry placed between the run's own solution and the
     # lowest achievable, as a hard cap (see optimizer_v3.run_lp). 0 = off.
     carry_lean: float = 0.0

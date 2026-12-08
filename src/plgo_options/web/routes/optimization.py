@@ -275,6 +275,9 @@ class OptimizationParams(BaseModel):
     # options at Deribit's standard margin, new longs' premium, the perp), USD. Set it to
     # the Deribit account's available funds, or a share of them. None (default) = no limit.
     deribit_margin_usd: float | None = None
+    # OKX margin: the same hard limit for this run's OKX legs, OKX being a separate
+    # account (Deribit's standard-margin formula until checked against OKX's). None = no limit.
+    okx_margin_usd: float | None = None
     # Carry Lean (0-1): place the book's carry between the run's own solution
     # (0, off) and the lowest carry the other settings allow (1), as a hard
     # cap; combined with max_carry_usd by taking the tighter of the two.
@@ -625,6 +628,7 @@ async def run_optimizer(params: OptimizationParams):
         carry_weight=params.carry_weight,
         max_carry_usd=params.max_carry_usd,
         deribit_margin_usd=params.deribit_margin_usd,
+        okx_margin_usd=params.okx_margin_usd,
         carry_lean=params.carry_lean,
         aggregate_collateral=aggregate_collateral,
         survive_drop_pct=params.survive_drop_pct,
@@ -649,13 +653,14 @@ async def run_optimizer(params: OptimizationParams):
     # Deribit is priced off its live book (pricing.exchange_quotes): load it just
     # before the run that selects it. A failed load is not fatal - Deribit legs
     # then fall back to the mid vol surface, like any uncalibrated counterparty.
-    if params.asset.upper() == "ETH" and any(
-            str(c).strip().lower() == "deribit" for c in (params.counterparties or [])):
-        try:
-            n = await exchange_quotes.load("Deribit", "ETH")
-            print(f"run_optimizer(): Deribit ETH book loaded, {n} two-sided options")
-        except Exception as e:
-            print(f"run_optimizer(): Deribit book load failed, mid vol fallback: {e}")
+    for venue in ("Deribit", "OKX"):
+        if params.asset.upper() == "ETH" and any(
+                str(c).strip().lower() == venue.lower() for c in (params.counterparties or [])):
+            try:
+                n = await exchange_quotes.load(venue, "ETH")
+                print(f"run_optimizer(): {venue} ETH book loaded, {n} two-sided options")
+            except Exception as e:
+                print(f"run_optimizer(): {venue} book load failed, mid vol fallback: {e}")
 
     usecase = OptimizerUseCase.from_portfolio_payload(pnl_data, run_params)
     try:

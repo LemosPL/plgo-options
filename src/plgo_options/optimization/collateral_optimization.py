@@ -113,6 +113,7 @@ class CollateralOptimization:
         pillar_anchor=None,
         deribit_margin=None,
         c_fee_usd=None,
+        exchange_margins=None,
     ):
         n_spots = len(spot_ladder)
         n_candidates = len(candidates)
@@ -574,33 +575,39 @@ class CollateralOptimization:
                     f"gross_collateral_{cp}",
                 )
 
-        # Deribit margin (see optimizer_v3.deribit_margin_used): the initial margin this
-        # run's Deribit legs add, standard margin, each instrument on its own, may not pass
-        # deribit_margin["limit_usd"]. Exact LP form of the max()es: s >= -final, s >= 0
-        # (short contracts), p >= final - held long, p >= 0 (new long contracts), a >= |final|
-        # (perp); only <= constraints use them, so the solver can always set them exact.
+        # Exchange margin (see optimizer_v3.deribit_margin_used), one constraint per exchange
+        # account (Deribit, OKX): the initial margin this run's legs there add, standard
+        # margin, each instrument on its own, may not pass that account's limit_usd. Exact LP
+        # form of the max()es: s >= -final, s >= 0 (short contracts), p >= final - held long,
+        # p >= 0 (new long contracts), a >= |final| (perp); only <= constraints use them, so
+        # the solver can always set them exact. ``deribit_margin`` is the one-account form.
+        margins = list(exchange_margins or [])
         if deribit_margin:
+            margins.append({"venue": "deribit", **deribit_margin})
+        for m in margins:
+            tag = "dbt" if m["venue"] == "deribit" else str(m["venue"])
             terms, fixed = [], 0.0
-            for k, (name, leg) in enumerate(deribit_margin["legs"].items()):
+            for k, (name, leg) in enumerate(m["legs"].items()):
                 e = float(leg["existing"])
                 final = e + pulp.lpSum(sign * (buy_vars[j] - sell_vars[j]) for j, sign in leg["members"])
                 if leg["perp"]:
-                    a = pulp.LpVariable(f"dbt_perp_{k}", lowBound=0, cat="Continuous")
-                    prob += a >= final, f"dbt_perp_pos_{k}"
-                    prob += a >= -final, f"dbt_perp_neg_{k}"
+                    a = pulp.LpVariable(f"{tag}_perp_{k}", lowBound=0, cat="Continuous")
+                    prob += a >= final, f"{tag}_perp_pos_{k}"
+                    prob += a >= -final, f"{tag}_perp_neg_{k}"
                     terms.append(float(leg["im"]) * a)
                     fixed += float(leg["im"]) * abs(e)
                     continue
-                s = pulp.LpVariable(f"dbt_short_{k}", lowBound=0, cat="Continuous")
-                prob += s >= -final, f"dbt_short_{k}"
-                terms.append(float(leg["im"]) * s)
+                s_ = pulp.LpVariable(f"{tag}_short_{k}", lowBound=0, cat="Continuous")
+                prob += s_ >= -final, f"{tag}_short_{k}"
+                terms.append(float(leg["im"]) * s_)
                 fixed += float(leg["im"]) * max(0.0, -e)
                 if leg["premium"]:
-                    p = pulp.LpVariable(f"dbt_long_{k}", lowBound=0, cat="Continuous")
-                    prob += p >= final - max(0.0, e), f"dbt_long_{k}"
+                    p = pulp.LpVariable(f"{tag}_long_{k}", lowBound=0, cat="Continuous")
+                    prob += p >= final - max(0.0, e), f"{tag}_long_{k}"
                     terms.append(float(leg["premium"]) * p)
             if terms:
-                prob += pulp.lpSum(terms) - fixed <= float(deribit_margin["limit_usd"]), "deribit_margin"
+                name = "deribit_margin" if m["venue"] == "deribit" else f"{m['venue']}_margin"
+                prob += pulp.lpSum(terms) - fixed <= float(m["limit_usd"]), name
 
         # The transfer fee is a fixed $ per transfer, so the transfer model adds
         # binaries; give branch-and-bound room beyond the pure LP's 1s budget.

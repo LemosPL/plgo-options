@@ -1876,6 +1876,11 @@
             title="Hard limit on the initial margin this run's Deribit legs add at Deribit, USD: short options at Deribit's standard margin (max(15% of spot - OTM, 10% of spot) + mark, per contract), new longs' premium, the perp at 4% of notional; each instrument on its own, no spread credit. Set it to the Deribit account's available funds, or a share of them. Blank = no limit (default). Too tight a limit makes the run infeasible. The limit binds on the LP's trades; the final trades (after box neutralizer, re-hedge and Max Trades) can land slightly off it.">
           <span id="optv2-deribit-margin-used" style="font-size:0.75rem;opacity:0.7"></span>
         </label>
+        <label class="pf-filter-label">OKX Margin ($)
+          <input type="number" id="optv2-okx-margin" step="50000" min="0" style="width:7rem"
+            title="The same hard limit for this run's OKX legs, OKX being a separate account: legs there never offset Deribit's. Uses Deribit's standard-margin formula (short options max(15% of spot - OTM, 10% of spot) + mark, new longs' premium, the perp at 4%) until checked against OKX's own margin rules. Blank = no limit (default).">
+          <span id="optv2-okx-margin-used" style="font-size:0.75rem;opacity:0.7"></span>
+        </label>
         <label class="pf-filter-label">Target Expiry
           <select id="optv2-target-expiry" style="width:8rem">
             <option value="">Select maturity…</option>
@@ -2907,6 +2912,11 @@
             <label for="optv4-deribit-margin">Deribit margin ($) <input type="number" id="optv4-deribit-margin" step="50000" min="0"></label>
             <span id="optv4-deribit-margin-used" class="optv3-hint"></span>
             <p class="optv3-hint">Hard limit on the initial margin this run's Deribit legs add at Deribit, USD: short options at Deribit's standard margin (max(15% of spot - OTM, 10% of spot) + mark, per contract), new longs' premium, the perp at 4% of notional; each instrument on its own, no spread credit. Set it to the Deribit account's available funds, or a share of them. Blank = no limit (default). Too tight a limit makes the run infeasible. The limit binds on the LP's trades; the final trades (after box neutralizer, re-hedge and Max Trades) can land slightly off it.</p>
+          </div>
+          <div class="optv3-field">
+            <label for="optv4-okx-margin">OKX margin ($) <input type="number" id="optv4-okx-margin" step="50000" min="0"></label>
+            <span id="optv4-okx-margin-used" class="optv3-hint"></span>
+            <p class="optv3-hint">The same hard limit for this run's OKX legs, OKX being a separate account: legs there never offset Deribit's. Uses Deribit's standard-margin formula until checked against OKX's own margin rules. Blank = no limit (default).</p>
           </div>
           <div class="optv3-field">
             <label for="optv4-survive-drop">Survive drop (%) <input type="number" id="optv4-survive-drop" step="5" min="0" max="95"></label>

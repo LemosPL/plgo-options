@@ -34,7 +34,7 @@ from ..pricing.cpty_pricing import resolve_price as resolve_cpty_price
 
 #from .portfolio import load_positions
 
-Counterparties = ["Keyrock", "Flowdesk", "Deribit"]
+Counterparties = ["Keyrock", "Flowdesk", "Deribit", "OKX"]
 
 # Exchange venue for perps — Binance Futures lists perps for both ETH and FIL
 # (Deribit doesn't offer FIL perpetuals). Perp candidates and the delta rehedge
@@ -629,7 +629,7 @@ class BaseOptimizer:
         for c in candidates:
             if c.opt == "F":
                 cost = spot * perp_cost_bps / 10_000.0
-            elif c.counterparty == "Deribit":
+            elif c.counterparty in ("Deribit", "OKX"):   # exchanges: same screen cost
                 cost = spot * deribit_txn_cost_pct / 100.0
             elif c.counterparty == "FlowDesk" or c.counterparty == "KeyRock":
                 cost = brokerage_txn_cost_pct / 100.0

@@ -1,4 +1,4 @@
-"""Live exchange quotes for the "exchange_book" pricing model (Deribit).
+"""Live exchange quotes for the "exchange_book" pricing model (Deribit, OKX).
 
 A calibrated OTC counterparty is priced off a model fitted to past trades
 (pricing.cpty_pricing). An exchange needs no fitting: its bid and ask are on
@@ -13,6 +13,11 @@ they were loaded: a run whose ``today`` is another day (a replay) finds
 nothing and falls back to the mid vol surface. Only instruments quoted on BOTH sides are
 kept, since the optimizer treats a leg with a buy price as fully priced and
 would otherwise sell into a missing bid at mid for free.
+
+OKX (ETH-USD options, coin-margined like Deribit's: quoted in ETH, 1 ETH a contract,
+08:00 UTC expiries) comes from two public calls: market/tickers for the touch and
+public/opt-summary for each expiry's forward (fwdPx), which plays the part of
+Deribit's underlying_price.
 """
 
 from __future__ import annotations
@@ -69,15 +74,58 @@ def parse(summaries: list[dict[str, Any]], now: datetime) -> dict:
     return out
 
 
+OKX_API = "https://www.okx.com/api/v5"
+
+
+def parse_okx(tickers: list[dict[str, Any]], summary: list[dict[str, Any]], now: datetime) -> dict:
+    """OKX tickers + option summary (one instrument family) -> the same mapping as ``parse``.
+    Each instrument's bid and ask (in ETH) become vols at its expiry's forward (fwdPx)."""
+    fwd = {s.get("instId"): s.get("fwdPx") for s in summary}
+    rows = []
+    for t in tickers:
+        parts = str(t.get("instId", "")).split("-")  # ETH-USD-261225-1600-C
+        if len(parts) != 5:
+            continue
+        try:
+            rows.append({"instrument_name": f"{parts[0]}-{datetime.strptime(parts[2], '%y%m%d'):%d%b%y}-{parts[3]}-{parts[4]}".upper(),
+                         "bid_price": float(t.get("bidPx") or 0), "ask_price": float(t.get("askPx") or 0),
+                         "underlying_price": float(fwd.get(t.get("instId")) or 0)})
+        except ValueError:
+            continue
+    return parse(rows, now)
+
+
+async def _okx_summaries(asset: str) -> tuple[list[dict], list[dict]]:
+    import httpx
+    family = f"{asset.upper()}-USD"
+    async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "Mozilla/5.0"}) as c:
+        out = []
+        for path, params in (("market/tickers", {"instType": "OPTION", "instFamily": family}),
+                             ("public/opt-summary", {"instFamily": family})):
+            r = await c.get(f"{OKX_API}/{path}", params=params)
+            r.raise_for_status()
+            body = r.json()
+            if body.get("code") != "0":
+                raise RuntimeError(f"OKX {path}: {body.get('msg')}")
+            out.append(body["data"])
+    return out[0], out[1]
+
+
 async def load(venue: str = "Deribit", asset: str = "ETH", client: Any = None) -> int:
     """Refresh one venue's quotes. Returns how many instruments are two-sided."""
+    now = datetime.now(timezone.utc)
+    key = (venue.lower(), asset.upper())
+    if key[0] == "okx":
+        tickers, summary = await _okx_summaries(asset)
+        _QUOTES[key] = parse_okx(tickers, summary, now)
+        _LOADED_ON[key] = date.today()
+        logger.info("exchange quotes: %s %s, %d two-sided", venue, asset, len(_QUOTES[key]))
+        return len(_QUOTES[key])
     if client is None:
         from ..market_data.deribit_client import DeribitClient
         client = DeribitClient()
     summaries = await client._get("get_book_summary_by_currency",
                                   {"currency": asset.upper(), "kind": "option"})
-    now = datetime.now(timezone.utc)
-    key = (venue.lower(), asset.upper())
     _QUOTES[key] = parse(summaries, now)
     _LOADED_ON[key] = date.today()  # local, like the optimizer's datetime.today()
     logger.info("exchange quotes: %s %s, %d two-sided", venue, asset, len(_QUOTES[key]))
@@ -103,3 +151,15 @@ def deribit_option_fee_usd(S: float, price_usd: float) -> float:
     """Deribit's option taker fee per 1-ETH contract: 0.03% of the underlying,
     capped at 12.5% of the option price. Check against the current fee schedule."""
     return min(0.0003 * S, 0.125 * price_usd) if math.isfinite(price_usd) else 0.0
+
+
+# Exchanges whose option legs pay a taker fee on top of their price (cpty_pricing's
+# exchange_book model, optimizer_v3.exchange_fee_usd).
+FEE_VENUES = ("deribit", "okx")
+
+
+def option_fee_usd(venue: str, S: float, price_usd: float) -> float:
+    """An exchange's option taker fee per 1-ETH contract. OKX: Deribit's schedule
+    (0.03% of the underlying, capped at 12.5% of the price) until PLGO's OKX fee tier
+    is known -- a placeholder to confirm against OKX's schedule."""
+    return deribit_option_fee_usd(S, price_usd) if str(venue).strip().lower() in FEE_VENUES else 0.0

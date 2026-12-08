@@ -312,7 +312,7 @@ class OptimizerV2(BaseOptimizer):
             if c.opt == "F":
                 # ETH-PERPETUAL stays unrestricted
                 bounds.append((-max_collateral / max(price, 1.0), max_collateral / max(price, 1.0)))
-            elif c.counterparty == "Deribit":
+            elif c.counterparty in ("Deribit", "OKX"):
                 bounds.append((-max_collateral / max(price, 1.0), max_collateral / max(price, 1.0)))
             elif held_qty > 0:
                 # long option: can only sell to reduce/close

@@ -55,6 +55,10 @@ CPTY_PRICING: dict[str, dict[str, dict]] = {
     "Deribit": {
         "ETH": {"model": "exchange_book", "venue": "Deribit"},
     },
+    # OKX ETH-USD options: same model, OKX's own book (exchange_quotes.parse_okx).
+    "OKX": {
+        "ETH": {"model": "exchange_book", "venue": "OKX"},
+    },
 }
 
 
@@ -122,7 +126,7 @@ def resolve_price(
             return None
         vol_pct = quote[1] if side == "buy" else quote[0]
         price = bs_price(spot, strike, T, 0.0, vol_pct / 100.0, opt)
-        fee = exchange_quotes.deribit_option_fee_usd(spot, price)
+        fee = exchange_quotes.option_fee_usd(method["venue"], spot, price)
         return (price + fee if side == "buy" else max(price - fee, 0.0)), vol_pct
 
     if method["model"] == "otm_flat_vol_itm_intrinsic":
