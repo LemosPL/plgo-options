@@ -29,6 +29,18 @@ DERIBIT_TESTNET_CLIENT_SECRET = os.environ.get("DERIBIT_TESTNET_CLIENT_SECRET", 
 # DERIBIT_TESTNET says: set it only once the testnet suite has passed.
 DERIBIT_CONNECTOR_PRODUCTION = os.environ.get("DERIBIT_CONNECTOR_PRODUCTION", "0") == "1"
 
+# OKX execution (execution/okx.py). Demo trading unless OKX_DEMO=0 and OKX_CONNECTOR_PRODUCTION=1.
+# An EEA account may need its regional API host here instead of www.okx.com.
+OKX_API_URL = os.environ.get("OKX_API_URL", "https://www.okx.com")
+OKX_DEMO = os.environ.get("OKX_DEMO", "1") == "1"
+OKX_DEMO_API_KEY = os.environ.get("OKX_DEMO_API_KEY", "")
+OKX_DEMO_API_SECRET = os.environ.get("OKX_DEMO_API_SECRET", "")
+OKX_DEMO_API_PASSPHRASE = os.environ.get("OKX_DEMO_API_PASSPHRASE", "")
+OKX_API_KEY = os.environ.get("OKX_API_KEY", "")
+OKX_API_SECRET = os.environ.get("OKX_API_SECRET", "")
+OKX_API_PASSPHRASE = os.environ.get("OKX_API_PASSPHRASE", "")
+OKX_CONNECTOR_PRODUCTION = os.environ.get("OKX_CONNECTOR_PRODUCTION", "0") == "1"
+
 # Anthropic API
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
