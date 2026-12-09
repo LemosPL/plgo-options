@@ -263,7 +263,7 @@ def test_routes_create_act_and_refuse_live(tmp_path, monkeypatch):
             await routes.act(oid, "resume")
         assert e.value.status_code == 409
         st = await routes.status()
-        assert st["counts"] == {"cancelled": 1} and st["modes"] == {"paper": True, "testnet": routes.testnet_configured(), "live": False}
+        assert st["counts"] == {"cancelled": 1} and st["modes"] == {"paper": True, "testnet": routes.testnet_configured(), "live": False, "okx_testnet": routes.okx_demo_configured()}
         assert (await routes.detail(oid))["order"]["id"] == oid
     run(body)
 
@@ -289,7 +289,7 @@ def test_optimizer_legs_kept_named_netted_and_skipped_with_reasons():
     assert legs[-1]["kind"] == "perp" and legs[-1]["sources"] == ["Buy 34 ETH-PERPETUAL @ Deribit"]
     reasons = sorted(s["reason"] for s in skipped)
     assert reasons == ["booked with Flowdesk, not Deribit", "nets to zero",
-                       "no Deribit expiry code or whole strike", "not an option or the perp: put it on by hand"]
+                       "no expiry code or whole strike", "not an option or the perp: put it on by hand"]
 
 
 def test_preview_prices_listed_legs_and_drops_the_rest(monkeypatch):
@@ -1050,7 +1050,7 @@ def test_a_rejection_no_retry_gets_past_pauses_the_order_and_says_why(tmp_path, 
         out = await bot.run_tick(NOW + 90, books, off)
         assert out["orders"][0]["action"] == "blocked" and "not enough margin" in out["orders"][0]["detail"]
         o = await store.get_order(oid)
-        assert o["status"] == "paused" and "not enough margin on the testnet account" in o["note"]
+        assert o["status"] == "paused" and "not enough margin on the Deribit testnet account" in o["note"]
         (row,) = [r for r in await store.list_orders() if r["id"] == oid]
         assert row["last_action"] == "blocked" and "not_enough_funds" in row["last_detail"]
         n = len(venue.sent)
@@ -1059,7 +1059,7 @@ def test_a_rejection_no_retry_gets_past_pauses_the_order_and_says_why(tmp_path, 
         venue.reject = "Invalid params: {'reason': 'instrument not found', 'param': 'instrument_name'}"
         await store.set_status(oid, store.WORKING)                      # resumed
         out = await bot.run_tick(NOW + 150, books, off)
-        assert out["orders"][0]["action"] == "blocked" and "is not listed on testnet" in out["orders"][0]["detail"]
+        assert out["orders"][0]["action"] == "blocked" and "is not listed on Deribit testnet" in out["orders"][0]["detail"]
     run(body)
 
 

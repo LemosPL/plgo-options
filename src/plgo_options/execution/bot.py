@@ -23,6 +23,13 @@ spline falls back to spread-only weights.
 A perp hedge sent with the options (perp.py) is worked after them on each pass, keeping pace
 with their fills.
 
+Venues. An option order trades on Deribit or on OKX (``ThresholdOrder.venue``). An OKX order
+is priced like a Deribit one, off Deribit's spline and index, which are the reference market,
+but decides on and takes OKX's own book (okx_market.py), with Deribit's fee schedule until
+OKX's is in. Its "testnet" mode is OKX demo trading (okx.py); OKX production is not enabled.
+The perp hedge stays on Deribit whatever its options' venue. Day caps, halts and the 2-minute
+rest after a fill are per mode and instrument name, shared by the two venues.
+
 After a fill the bot keeps coming back, working orders or not, until its markouts are taken
 (markouts.py: the market 5 s to 1 h after each fill, recorded at the start of each pass).
 
@@ -58,9 +65,10 @@ from plgo_options.market_data.deribit_quotes import QuoteFeed
 from plgo_options.pricing.exchange_quotes import deribit_option_fee_usd
 from plgo_options.pricing.smile_fit import fit_error, otm_quotes, spline_fair, spline_smile
 
-from . import leftovers, markouts, perp, rails, store
+from . import leftovers, markouts, okx_market, perp, rails, store
 from .models import BookDepth, BookTop, OrderIntent, OrderStatus
 from .deribit import ConnectorError, testnet_connector
+from .okx import demo_connector as okx_demo_connector
 from .paper import PaperConnector, deribit_option_fee
 from .threshold import MARKET_LOOKBACK, MAX_FIT_ERROR, QTY_STEP, ThresholdOrder, decide, market_vp
 
@@ -78,6 +86,18 @@ CONNECTORS: dict[str, Callable[[], Any]] = {"testnet": testnet_connector, "live"
 # books_fn(expiries, instruments) -> {expiry: books}: every option of the expiries, and
 # the instruments' own books with their levels
 BooksFn = Callable[[list[str], list[str]], Awaitable[dict[str, list[dict]]]]
+# okx_books_fn(instruments) -> {instrument: book}: OKX's books in Deribit's shape (okx_market.books)
+OkxBooksFn = Callable[[list[str]], Awaitable[dict[str, dict]]]
+VENUE_NAMES = {"deribit": "Deribit", "okx": "OKX"}
+
+
+def connector_for(o: ThresholdOrder) -> Any:
+    """The connector an order's venue and mode send to, or ConnectorError."""
+    if o.venue == "okx":
+        if o.mode != "testnet":
+            raise ConnectorError("OKX production is not enabled: OKX orders run on demo trading (testnet) only")
+        return okx_demo_connector()
+    return CONNECTORS[o.mode]()
 
 
 def _summary_book(s: dict) -> dict:
@@ -144,9 +164,12 @@ def _depth(b: dict) -> BookDepth:
                      [tuple(x) for x in b.get("asks") or []], b.get("mark_price"), time.time())
 
 
-def _price(expiry: str, books: list[dict], orders: list[ThresholdOrder], now: float) -> dict[int, tuple | str]:
-    """{order id: (fair, book) or why there is none}: one spline for the expiry. CPU only."""
+def _price(expiry: str, books: list[dict], orders: list[ThresholdOrder], now: float,
+           okx: dict[str, dict] | None = None) -> dict[int, tuple | str]:
+    """{order id: (fair, book) or why there is none}: one spline for the expiry, from Deribit's books. An OKX
+    order's book is OKX's (``okx``), carrying Deribit's index to turn its ETH prices into USD. CPU only."""
     by_name = {b["instrument_name"]: b for b in books}
+    index = next((b["estimated_delivery_price"] for b in books if b.get("estimated_delivery_price")), None)
     q = otm_quotes(expiry, books, dt.datetime.fromtimestamp(now, dt.timezone.utc))
     smile = spline_smile(q) if q is not None else None
     bad = None
@@ -158,8 +181,12 @@ def _price(expiry: str, books: list[dict], orders: list[ThresholdOrder], now: fl
     out: dict[int, tuple | str] = {}
     for o in orders:
         book = by_name.get(o.instrument)
+        if o.venue == "okx":
+            theirs = (okx or {}).get(o.instrument)
+            S = (book or {}).get("estimated_delivery_price") or index
+            book = theirs | {"estimated_delivery_price": S} if theirs and S else None
         if book is None or book.get("bids") is None:
-            out[o.id] = f"{o.instrument}: no order book"
+            out[o.id] = f"{o.instrument}: no {VENUE_NAMES.get(o.venue, o.venue)} order book"
         elif q is None:
             out[o.id] = f"{expiry}: too few two-sided strikes to fit"
         elif bad:
@@ -211,7 +238,7 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
             return {"id": o.id, "action": "day_cap", "detail": why}
         cut = why or cut
         try:
-            conn = CONNECTORS[o.mode]()
+            conn = connector_for(o)
             ok = await conn.healthy()  # auth, rate limit, ETH locked, or an earlier send still in doubt
             before = await rails.position(conn, o.instrument) if ok else 0.0
         except ConnectorError as ex:
@@ -219,7 +246,8 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
         else:
             why = "unhealthy"
         if not ok:
-            await _tick(o, now, "connector_down", record, detail=f"{o.mode} connector {why}: nothing sent", **ctx)
+            await _tick(o, now, "connector_down", record,
+                        detail=f"{VENUE_NAMES.get(o.venue, o.venue)} {o.mode} connector {why}: nothing sent", **ctx)
             return {"id": o.id, "action": "connector_down"}
     intent = OrderIntent(intent_id=f"thr{o.id}-{int(now * 1000)}", proposal_id=f"exec-{o.id}",
                          instrument=o.instrument, side=o.side, qty=qty, limit_price=d.limit_price,
@@ -227,14 +255,14 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
     st = await conn.submit(intent)
     if st.status is OrderStatus.REJECTED:
         if why := _blocking(o, st.reject_reason or ""):  # retrying cannot help: stop and say so on the page
-            detail = f"{why}; paused, nothing more sent: fix it, then resume (Deribit: {st.reject_reason})"
+            detail = f"{why}; paused, nothing more sent: fix it, then resume ({VENUE_NAMES.get(o.venue, o.venue)}: {st.reject_reason})"
             await store.add_tick(o.id, now, "blocked", detail=detail, **ctx)
             await store.set_status(o.id, store.PAUSED, detail)
             return {"id": o.id, "action": "blocked", "detail": detail}
         await _tick(o, now, "rejected", record, detail=st.reject_reason or "", **ctx)
         return {"id": o.id, "action": "rejected", "detail": st.reject_reason}
     if not st.fills:  # an IOC that met nothing at our limit on that venue's book: no rest, the next pass decides again
-        detail = f"IOC {o.side} {qty:g} at {d.limit_price} on {o.mode}: nothing there at that price"
+        detail = f"IOC {o.side} {qty:g} at {d.limit_price} on {VENUE_NAMES.get(o.venue, o.venue)} {o.mode}: nothing there at that price"
         if o.mode != "paper" and (bad := await rails.reconcile(conn, o.instrument, before, 0.0)):  # a fill we were not told of
             await store.set_halt(o.mode, bad, now)
             await store.add_tick(o.id, now, "mismatch", detail=f"{bad}: {o.mode} halted")
@@ -276,10 +304,13 @@ def _blocking(o: ThresholdOrder, reason: str) -> str | None:
     price that moved, a book that changed). On 23 Nov 2026 testnet orders were refused ~240 times an hour each
     for three hours, the account out of margin (not_enough_funds), one on a strike testnet does not list."""
     r = reason.lower()
-    if "not_enough_funds" in r or "not enough funds" in r:
-        return f"not enough margin on the {o.mode} account: free some (close or shrink a position) or top it up"
-    if "instrument not found" in r:
-        return f"{o.instrument} is not listed on {o.mode}"
+    venue = VENUE_NAMES.get(o.venue, o.venue)
+    if "not_enough_funds" in r or "not enough funds" in r or "insufficient" in r:   # OKX: "Insufficient ... margin"
+        return f"not enough margin on the {venue} {o.mode} account: free some (close or shrink a position) or top it up"
+    if "instrument not found" in r or "not listed on okx" in r:
+        return f"{o.instrument} is not listed on {venue} {o.mode}"
+    if "has no good_til_day" in r:
+        return f"{venue} has no such order type"
     return None
 
 
@@ -301,7 +332,8 @@ def _hms(ts: float) -> str:
 
 
 async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bool]],
-                record: bool, perp_fn: perp.PerpFn = perp.production_book) -> dict[str, Any]:
+                record: bool, perp_fn: perp.PerpFn = perp.production_book,
+                okx_books_fn: OkxBooksFn = okx_market.books) -> dict[str, Any]:
     """One pass over the working orders; the caller holds the lease."""
     out: dict[str, Any] = {"ts": now, "orders": []}
     try:
@@ -333,7 +365,7 @@ async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bo
     hedges = [o for o in live if o.is_perp]
     live = [o for o in live if not o.is_perp]
     try:
-        await _options(now, live, books_fn, record, out)
+        await _options(now, live, books_fn, record, out, okx_books_fn)
     finally:  # the hedges after the options, so they see this pass's fills
         for o in hedges:
             try:
@@ -346,7 +378,7 @@ async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bo
 
 
 async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, record: bool,
-                   out: dict[str, Any]) -> None:
+                   out: dict[str, Any], okx_books_fn: OkxBooksFn = okx_market.books) -> None:
     rested = await store.last_fill_ts([o.instrument for o in live])
     active = []
     for o in live:
@@ -371,11 +403,17 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
             await _tick(o, now, "no_book", record, detail=detail)
             out["orders"].append({"id": o.id, "action": "no_book", "detail": detail})
         return
+    okx_books: dict[str, dict] = {}
+    if on_okx := sorted({o.instrument for o in active if o.venue == "okx"}):
+        try:
+            okx_books = await okx_books_fn(on_okx)
+        except Exception as ex:  # OKX's books are out: its orders wait (no book), Deribit's go on
+            out["okx_error"] = f"OKX: {type(ex).__name__}: {ex}"
     out["books_secs"] = round(time.time() - t0, 2)
     seen = await store.recent_costs([o.id for o in active], now - MARKET_LOOKBACK)  # threshold.market_vp
     for e, orders in by_exp.items():
         try:
-            priced = await asyncio.to_thread(_price, e, books.get(e, []), orders, now)
+            priced = await asyncio.to_thread(_price, e, books.get(e, []), orders, now, okx_books)
         except Exception as ex:  # the expiry cannot be priced: say so on each order, go on
             priced = {o.id: f"{e}: {type(ex).__name__}: {ex}" for o in orders}
         for o in orders:
@@ -395,7 +433,8 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
 
 async def run_tick(now: float | None = None, books_fn: BooksFn = _books,
                    halted: Callable[[], Awaitable[bool]] = kill_switch_on,
-                   perp_fn: perp.PerpFn = perp.production_book) -> dict[str, Any]:
+                   perp_fn: perp.PerpFn = perp.production_book,
+                   okx_books_fn: OkxBooksFn = okx_market.books) -> dict[str, Any]:
     """A single pass under the lease, everything recorded."""
     now = now or time.time()
     if not await _busy(now):  # idle: write nothing (on Cloud Run the DB sits on GCS FUSE)
@@ -404,7 +443,7 @@ async def run_tick(now: float | None = None, books_fn: BooksFn = _books,
         return {"ts": now, "skipped": "another tick is running"}
     out: dict[str, Any] = {"ts": now, "orders": []}
     try:
-        out = await _pass(now, books_fn, halted, record=True, perp_fn=perp_fn)
+        out = await _pass(now, books_fn, halted, record=True, perp_fn=perp_fn, okx_books_fn=okx_books_fn)
         return out
     finally:
         await store.release_lock(LOCK, {"ts": now, "passes": 1, "n": len(out["orders"]),
@@ -416,7 +455,8 @@ async def run_minute(books_fn: BooksFn | None = None, halted: Callable[[], Await
                      sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
                      feed_fn: Callable[[], QuoteFeed] = QuoteFeed,
                      names_fn: Callable[[list[str]], Awaitable[list[str]]] = _names,
-                     perp_fn: perp.PerpFn = perp.production_book) -> dict[str, Any]:
+                     perp_fn: perp.PerpFn = perp.production_book,
+                     okx_books_fn: OkxBooksFn = okx_market.books) -> dict[str, Any]:
     """What one scheduler call does: a pass every ``period`` seconds for ``span``
     seconds under one lease, stopping early when no order is left working. Unless
     ``books_fn`` is given, the passes read a quote feed held for the call over every
@@ -440,7 +480,8 @@ async def run_minute(books_fn: BooksFn | None = None, halted: Callable[[], Await
             books_fn = functools.partial(_books, feed=feed)
         while True:
             try:
-                last = await _pass(clock(), books_fn, halted, record=passes == 0, perp_fn=perp_fn)
+                last = await _pass(clock(), books_fn, halted, record=passes == 0, perp_fn=perp_fn,
+                                   okx_books_fn=okx_books_fn)
             except Exception as ex:  # one failed pass must not cost the rest of the minute
                 last = {"orders": [], "error": f"{type(ex).__name__}: {ex}"}
             if last.get("error"):

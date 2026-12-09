@@ -33,8 +33,9 @@ from pydantic import BaseModel, Field
 
 from plgo_options.agents.store import kill_switch_on
 from plgo_options.config import SIGNALS_TOKEN
-from plgo_options.execution import bot, from_optimizer, leftovers, markouts, perp, rails, rfq, rfq_desk
+from plgo_options.execution import bot, from_optimizer, leftovers, markouts, okx_market, perp, rails, rfq, rfq_desk
 from plgo_options.execution.deribit import ConnectorError, testnet_configured
+from plgo_options.execution.okx import demo_configured as okx_demo_configured
 from plgo_options.execution import store
 from plgo_options.market_data.smile_recorder import RateLimited
 from plgo_options.pricing.smile_fit import parse_exp
@@ -69,6 +70,8 @@ class OrderCreate(BaseModel):
     note: str = ""
     leftover_rfq: bool = Field(False, description="at the deadline, send the remainder as a Block RFQ the bot "
                                                  "accepts within the hard limit (testnet)")
+    venue: Literal["deribit", "okx"] = Field("deribit", description="the exchange an option order trades on; "
+                                             "OKX: paper or testnet (OKX demo trading) only; the perp is Deribit's")
 
 
 async def _listed(instrument: str) -> bool:
@@ -128,7 +131,8 @@ async def status():
         day[m] = {"contracts": q, "premium_usd": p}
     live_off = rails.live_blocker()
     return {"kill_switch": await kill_switch_on(), "last_tick": await store.last_run(bot.LOCK),
-            "counts": counts, "modes": {"paper": True, "testnet": testnet_configured(), "live": live_off is None},
+            "counts": counts, "modes": {"paper": True, "testnet": testnet_configured(), "live": live_off is None,
+                                        "okx_testnet": okx_demo_configured()},
             "live_note": live_off or "production on", "caps": rails.caps(), "today": day,
             "halts": await store.halts(), "leftover_rfq": list(leftovers.modes())}
 
@@ -138,9 +142,26 @@ async def orders(limit: int = 100):
     return {"orders": await store.list_orders(limit)}
 
 
+async def _okx_listed(instrument: str) -> bool:
+    try:
+        return instrument in await okx_market.listed("ETH")
+    except httpx.HTTPError:
+        return False
+
+
 async def _check(req: OrderCreate, now: float) -> str | None:
     """Why the order cannot be created, or None."""
-    if req.mode == "testnet" and not testnet_configured():
+    if req.venue == "okx":
+        if req.instrument == perp.INSTRUMENT:
+            return "the perp hedge trades on Deribit: send it with venue deribit"
+        if req.mode == "live":
+            return "OKX production is not enabled: OKX orders run in paper or testnet (OKX demo trading)"
+        if req.mode == "testnet" and not okx_demo_configured():
+            return ("no OKX demo key on this server: set OKX_DEMO_API_KEY, OKX_DEMO_API_SECRET and "
+                    "OKX_DEMO_API_PASSPHRASE")
+        if req.leftover_rfq:
+            return "the remainder's Block RFQ is Deribit's: untick it for an OKX order"
+    elif req.mode == "testnet" and not testnet_configured():
         return "no testnet key on this server: set DERIBIT_TESTNET_CLIENT_ID and DERIBIT_TESTNET_CLIENT_SECRET"
     if req.instrument == perp.INSTRUMENT:  # the hedge: no option checks, no contract cap
         if req.mode != "paper" and not req.confirmed:
@@ -156,7 +177,10 @@ async def _check(req: OrderCreate, now: float) -> str | None:
         return "qty must be a whole number of contracts"
     if parse_exp(req.instrument.split("-")[1]).timestamp() <= now + req.hours * 3600:
         return "the option expires before the deadline"
-    if not await _listed(req.instrument):
+    if req.venue == "okx":
+        if not await _okx_listed(req.instrument):
+            return f"{req.instrument} is not listed on OKX"
+    elif not await _listed(req.instrument):
         return f"{req.instrument} is not an active Deribit instrument"
     return None
 
@@ -167,21 +191,26 @@ async def _create(req: OrderCreate, by: str, now: float, hedge_of: list[int] | N
                                         0, 0, 0, req.qty, req.mode, by, req.note, now, hedge_of=hedge_of or [])
     return await store.create_order(req.instrument, req.side, req.qty, now + req.hours * 3600, req.start_vp,
                                     req.end_vp, req.hard_vp, req.cap, req.mode, by, req.note, now,
-                                    leftover_rfq=req.leftover_rfq)
+                                    leftover_rfq=req.leftover_rfq, venue=req.venue)
 
 
 async def _margin(orders: list[OrderCreate]) -> tuple[list[OrderCreate], list[dict], str | None]:
     """(the orders the venue lists, the ones it does not with their reason, why none can go or None): the
-    margin check of rails.margin_check for a testnet or live batch, all of one mode; paper passes."""
+    margin check of rails.margin_check for a testnet or live batch, all of one mode; paper passes. Deribit's
+    orders only: OKX's go unchecked (no pre-trade margin check yet; an order OKX cannot margin is refused by
+    OKX and pauses, bot._blocking)."""
     mode = orders[0].mode if orders else "paper"
-    if mode == "paper":
-        return orders, [], None
-    open_ = [o for o in await store.list_orders(1000) if o["mode"] == mode and o["status"] in (store.WORKING, store.PAUSED)]
+    okx = [o for o in orders if o.venue == "okx"]
+    orders = [o for o in orders if o.venue != "okx"]
+    if mode == "paper" or not orders:
+        return orders + okx, [], None
+    open_ = [o for o in await store.list_orders(1000) if o["mode"] == mode and o.get("venue", "deribit") != "okx"
+             and o["status"] in (store.WORKING, store.PAUSED)]
     try:
         m = await rails.margin_check(mode, [o.model_dump() for o in orders], open_)
     except ConnectorError as e:
         return [], [], f"could not check the {mode} account's margin, nothing created: {e}"
-    keep = [o for o in orders if o.instrument not in m["unlisted"]]
+    keep = [o for o in orders if o.instrument not in m["unlisted"]] + okx
     refused = [{"instrument": o.instrument, "reason": f"{o.instrument} is not listed on {mode}"}
                for o in orders if o.instrument in m["unlisted"]]
     if not m["ok"]:

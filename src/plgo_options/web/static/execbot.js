@@ -115,7 +115,7 @@
         + ` <button class="btn-secondary" data-act="cancel" data-id="${o.id}" style="${bs};color:var(--red)">Cancel</button>`;
       const stColor = { working: "var(--green)", paused: "var(--orange)", expired: "var(--red)" }[o.status] || "var(--muted)";
       return `<tr data-id="${o.id}" style="cursor:pointer${o.id === selected ? ";background:var(--hover-bg)" : ""}">
-        <td>${o.id}</td><td style="text-align:left">${esc(o.instrument)}</td>
+        <td>${o.id}</td><td style="text-align:left">${esc(o.instrument)}${venueTag(o)}</td>
         <td style="text-align:left">${o.side === "buy" ? "Buy" : "Sell"}</td>
         <td>${o.instrument.endsWith("-PERPETUAL") ? `${fmt(o.filled, 2)} / ${fmt(o.qty, 2)} ETH` : `${fmt(o.filled)} / ${fmt(o.qty)}`}
           <div style="height:4px;background:var(--border);border-radius:2px;margin-top:3px">
@@ -308,6 +308,11 @@
   const warnBox = (ws) => (ws || []).map((w) => `<div style="border:1px solid var(--red);border-left-width:4px;border-radius:6px;
       padding:.45rem .65rem;margin-bottom:.6rem;font-size:.78rem"><b style="color:var(--red)">${esc(w.title || "Spline off its quotes")}</b> — ${esc(w.message)}</div>`).join("");
 
+  // OKX orders carry a tag; Deribit is the default and goes untagged
+  function venueTag(o) {   // a declaration, hoisted: the orders table may render before this line runs
+    return o.venue === "okx" ? ` <span style="font-size:.7rem;padding:0 .3rem;border:1px solid var(--border);border-radius:4px;color:var(--muted)">OKX</span>` : "";
+  }
+
   // ── review: an optimizer solution → orders ────────────────────
   function params() {
     const n = (id) => parseFloat($(id).value);
@@ -321,8 +326,10 @@
     const st = lastStatus || {}, cp = st.caps || {}, td = (st.today || {})[mode] || {};
     const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL")).reduce((a, o) => a + o.qty, 0);
     const left = Math.max(0, (cp.day_contracts || 0) - (td.contracts || 0));
-    const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
-    const ok = confirm(`Send ${orders.length} order(s) to Deribit ${mode === "live" ? "PRODUCTION (real money)" : "testnet"}?\n\n${lines}\n\n`
+    const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}${o.venue === "okx" ? " (OKX demo)" : ""}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
+    const where = orders.some((o) => o.venue === "okx") ? (mode === "live" ? "Deribit PRODUCTION (real money) and OKX" : "Deribit testnet and OKX demo trading")
+      : `Deribit ${mode === "live" ? "PRODUCTION (real money)" : "testnet"}`;
+    const ok = confirm(`Send ${orders.length} order(s) to ${where}?\n\n${lines}\n\n`
       + `Today in ${mode}: ${fmt(td.contracts || 0)} of ${fmt(cp.day_contracts)} contracts, $${fmt(td.premium_usd || 0)} of $${fmt(cp.day_premium_usd)} premium.`
       + (total > left ? `\n${fmt(total)} option contracts in all, ${fmt(left)} left under today's cap: the bot stops at the cap, `
         + "the rest waits for tomorrow's (UTC) or is left at the deadline." : ""));
@@ -349,17 +356,17 @@
     const { legs, skipped } = review.data;
     $("xb-review-warn").innerHTML = warnBox(review.data.warnings);
     $("xb-review-sub").textContent = `${review.meta.source || "Optimizer"} · ${review.trades.length} trade(s) in the solution · `
-      + `${legs.length} Deribit order(s) · priced ${when(review.data.asof)}`;
+      + `${legs.length} order(s)${legs.some((l) => l.venue === "okx") ? ` (${legs.filter((l) => l.venue === "okx").length} on OKX)` : ""} · priced ${when(review.data.asof)}`;
     $("xb-review-body").innerHTML = legs.length ? legs.map((l, i) => `<tr>
         <td><input type="checkbox" class="xb-r-pick" data-i="${i}" ${l.note && l.note.startsWith("outside") ? "" : "checked"}></td>
-        <td style="text-align:left" title="${esc(l.sources.join("\n"))}">${esc(l.instrument)}</td>
+        <td style="text-align:left" title="${esc(l.sources.join("\n"))}">${esc(l.instrument)}${venueTag(l)}</td>
         <td style="text-align:left">${l.side === "buy" ? "Buy" : "Sell"}</td>
         <td><input type="number" class="xb-r-qty" data-i="${i}" value="${l.qty}" ${l.kind === "perp" ? 'min="0.01" step="0.01"' : 'min="1" step="1"'} style="width:6rem">${l.kind === "perp" ? ` <span style="color:var(--muted)">ETH${l.notional_usd ? ` · ${usd(l.notional_usd, 0)}` : ""}</span>` : ""}</td>
         <td>${usd(l.fair_usd)}</td><td>${l.iv != null ? fmt(l.iv, 1) + "%" : "—"}</td>
         <td>${usd(l.best_cost_usd)} <span style="color:var(--muted)">(${l.kind === "perp" ? fmt(l.best_cost_bps, 1) + " bps" : fmt(l.best_cost_vp, 2) + " vp"})</span></td>
         <td>${l.now_qty ? fmt(l.now_qty, l.kind === "perp" ? 2 : 0) : "—"}</td>
         <td style="text-align:left;color:var(--muted)">${esc(l.note || "")}</td></tr>`).join("")
-      : `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:1rem">No trade in this solution can go to Deribit.</td></tr>`;
+      : `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:1rem">No trade in this solution can go to Deribit or OKX.</td></tr>`;
     $("xb-review-skipped").innerHTML = skipped.length
       ? `<div style="font-weight:600;margin-bottom:.25rem">Not sent (${skipped.length})</div>`
         + skipped.map((s) => `<div>${esc(s.trade)} — <span style="color:var(--muted)">${esc(s.reason)}</span></div>`).join("")
@@ -564,7 +571,9 @@
     if (!picked.length) { status("Tick at least one order.", true); return; }
     const orders = picked.map((i) => {
       const l = review.data.legs[i];
-      return { instrument: l.instrument, side: l.side, qty: qtys[i], ...p,
+      const venue = l.venue || "deribit";
+      return { instrument: l.instrument, side: l.side, qty: qtys[i], ...p, venue,
+        leftover_rfq: venue === "okx" ? false : p.leftover_rfq,   // the remainder's Block RFQ is Deribit's
         note: `${review.meta.source || "Optimizer"}: ${l.sources.join(" + ")}`.slice(0, 500) };
     });
     if (!confirmVenue(orders, p.mode)) return;

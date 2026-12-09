@@ -118,6 +118,9 @@ async def init_exec_tables() -> None:
     # the perp hedge of a batch of option orders (26 Nov 2026)
     if "hedge_of" not in have:
         await db.execute("ALTER TABLE exec_orders ADD COLUMN hedge_of TEXT")
+    # the exchange an option order trades on (9 Dec 2026): Deribit, or OKX
+    if "venue" not in have:
+        await db.execute("ALTER TABLE exec_orders ADD COLUMN venue TEXT NOT NULL DEFAULT 'deribit'")
     await db.commit()
 
 
@@ -126,19 +129,21 @@ def _order(r: Any) -> ThresholdOrder:
                           filled=r["filled"], created_ts=r["created_ts"], deadline_ts=r["deadline_ts"],
                           start_vp=r["start_vp"], end_vp=r["end_vp"], hard_vp=r["hard_vp"], cap=r["cap"],
                           mode=r["mode"], status=r["status"], leftover_rfq=bool(r["leftover_rfq"]),
-                          hedge_of=tuple(json.loads(r["hedge_of"])) if r["hedge_of"] else ())
+                          hedge_of=tuple(json.loads(r["hedge_of"])) if r["hedge_of"] else (),
+                          venue=r["venue"] or "deribit")
 
 
 async def create_order(instrument: str, side: str, qty: float, deadline_ts: float, start_vp: float,
                        end_vp: float, hard_vp: float, cap: float, mode: str = "paper",
                        created_by: str = "", note: str = "", now: float | None = None,
-                       leftover_rfq: bool = False, hedge_of: list[int] | None = None) -> int:
+                       leftover_rfq: bool = False, hedge_of: list[int] | None = None,
+                       venue: str = "deribit") -> int:
     db = await get_db()
     cur = await db.execute(
         "INSERT INTO exec_orders (created_ts, created_by, instrument, side, qty, deadline_ts, start_vp,"
-        " end_vp, hard_vp, cap, mode, note, leftover_rfq, hedge_of) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " end_vp, hard_vp, cap, mode, note, leftover_rfq, hedge_of, venue) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (now or time.time(), created_by, instrument, side, qty, deadline_ts, start_vp, end_vp, hard_vp,
-         cap, mode, note, int(leftover_rfq), json.dumps(list(hedge_of)) if hedge_of is not None else None))
+         cap, mode, note, int(leftover_rfq), json.dumps(list(hedge_of)) if hedge_of is not None else None, venue))
     await db.commit()
     return cur.lastrowid
 

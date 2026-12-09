@@ -6,7 +6,12 @@ instrument (an unwind and a new leg can cancel out) and rounds to whole
 contracts. Everything dropped comes back with the reason, so the page can show
 what will not be executed and why.
 
-The solution's perp trades with Deribit net into one ETH-PERPETUAL leg (qty in ETH, kind "perp"), which
+``exchange_legs`` does the same for every exchange the bot trades: Deribit and OKX, each leg
+tagged with its ``venue``, netted per venue (a Deribit and an OKX trade on one strike are two
+legs). OKX legs keep Deribit's names; the bot maps them (okx.py).
+
+The solution's perp trades with Deribit, and with OKX (hedged on Deribit: the bot trades no OKX
+perp), net into one ETH-PERPETUAL leg (qty in ETH, kind "perp"), which
 the bot works alongside the options, keeping pace with their fills (perp.py).
 
 ``preview`` adds what the bot would see right now: whether the instrument is
@@ -29,7 +34,7 @@ import httpx
 
 from plgo_options.pricing.smile_fit import fit_error, otm_quotes, parse_exp, spline_fair, spline_smile
 
-from . import perp
+from . import okx_market, perp
 from .models import BookDepth
 from .threshold import MAX_FIT_ERROR, ThresholdOrder, decide
 
@@ -52,18 +57,33 @@ def expiry_code(t: dict) -> str | None:
     return f"{d.day}{MONTHS[d.month - 1]}{d.strftime('%y')}"
 
 
+VENUES = {"deribit": "Deribit", "okx": "OKX"}
+
+
 def deribit_legs(trades: list[dict], asset: str = "ETH") -> tuple[list[dict], list[dict]]:
     """(legs, skipped). A leg: instrument, side, qty (whole contracts), sources (labels
-    of the solution's trades netted into it)."""
-    net: dict[str, dict] = {}
+    of the solution's trades netted into it). Deribit's trades only (the Block RFQ's)."""
+    legs, skipped = exchange_legs(trades, asset, venues=("deribit",))
+    for leg in legs:
+        leg.pop("venue", None)
+    return legs, skipped
+
+
+def exchange_legs(trades: list[dict], asset: str = "ETH",
+                  venues: tuple[str, ...] = tuple(VENUES)) -> tuple[list[dict], list[dict]]:
+    """deribit_legs for each of ``venues``: every option leg also has ``venue``. Whole contracts (ETH)
+    on OKX too, whose 0.1 ETH contracts would allow less. A perp trade with any of them is hedged on Deribit."""
+    allowed = " or ".join(VENUES[v] for v in venues)
+    net: dict[tuple[str, str], dict] = {}
     skipped = []
     hedge: dict | None = None
     for t in trades:
         label = f"{t.get('side', '')} {abs(float(t.get('qty') or 0)):g} {t.get('opt', '')} {t.get('strike', '')} " \
                 f"{expiry_code(t) or t.get('expiry', '')} @ {t.get('counterparty') or '—'}".strip()
         cpty = str(t.get("counterparty") or "").strip()
-        if cpty.lower() != "deribit":
-            skipped.append({"trade": label, "reason": f"booked with {cpty or 'no counterparty'}, not Deribit"})
+        venue = cpty.lower()
+        if venue not in venues:
+            skipped.append({"trade": label, "reason": f"booked with {cpty or 'no counterparty'}, not {allowed}"})
             continue
         opt = str(t.get("opt") or "").upper()
         if opt not in ("C", "P"):
@@ -77,18 +97,18 @@ def deribit_legs(trades: list[dict], asset: str = "ETH") -> tuple[list[dict], li
             side = str(t.get("side") or "").lower()
             hedge = hedge or {"instrument": f"{asset}-PERPETUAL", "signed": 0.0, "sources": []}
             hedge["signed"] += abs(qty) * (-1 if side.startswith("s") or (not side and qty < 0) else 1)
-            hedge["sources"].append(label)
+            hedge["sources"].append(label + (" (hedged on Deribit)" if venue != "deribit" else ""))
             continue
         code = expiry_code(t)
         strike = float(t.get("strike") or 0)
         if code is None or strike <= 0 or strike != int(strike):
-            skipped.append({"trade": label, "reason": "no Deribit expiry code or whole strike"})
+            skipped.append({"trade": label, "reason": "no expiry code or whole strike"})
             continue
         qty = float(t.get("qty") or 0)
         side = str(t.get("side") or "").lower()
         signed = abs(qty) * (-1 if side.startswith("s") or (not side and qty < 0) else 1)
         name = f"{asset}-{code}-{int(strike)}-{opt}"
-        leg = net.setdefault(name, {"instrument": name, "signed": 0.0, "sources": []})
+        leg = net.setdefault((venue, name), {"instrument": name, "venue": venue, "signed": 0.0, "sources": []})
         leg["signed"] += signed
         leg["sources"].append(label)
     legs = []
@@ -98,15 +118,15 @@ def deribit_legs(trades: list[dict], asset: str = "ETH") -> tuple[list[dict], li
             why = "nets to zero" if abs(leg["signed"]) < 1e-9 else f"nets to {abs(leg['signed']):.2f}, under 1 contract"
             skipped.append({"trade": " + ".join(leg["sources"]), "reason": why})
             continue
-        legs.append({"instrument": leg["instrument"], "side": "buy" if leg["signed"] > 0 else "sell", "qty": q,
-                     "sources": leg["sources"]})
+        legs.append({"instrument": leg["instrument"], "venue": leg["venue"],
+                     "side": "buy" if leg["signed"] > 0 else "sell", "qty": q, "sources": leg["sources"]})
     if hedge:
         q = round(abs(hedge["signed"]), 2)
         if q < 0.01:
             skipped.append({"trade": " + ".join(hedge["sources"]), "reason": "the perp trades net to zero"})
         else:
             legs.append({"instrument": hedge["instrument"], "side": "buy" if hedge["signed"] > 0 else "sell", "qty": q,
-                         "sources": hedge["sources"], "kind": "perp"})
+                         "sources": hedge["sources"], "kind": "perp", "venue": "deribit"})
     return legs, skipped
 
 
@@ -118,20 +138,24 @@ async def _listed(asset: str) -> set[str]:
 
 
 async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5, hours: float = 12.0,
-                  listed_fn=_listed, books_fn=None, perp_fn=None) -> dict[str, Any]:
-    """deribit_legs plus, per leg, what the bot would see now. The books are read as the bot reads
-    them (``preview_books``): one book summary for the smile, the legs' own books for their sizes."""
-    legs, skipped = deribit_legs(trades, asset)
+                  listed_fn=_listed, books_fn=None, perp_fn=None,
+                  okx_listed_fn=okx_market.listed, okx_books_fn=okx_market.books) -> dict[str, Any]:
+    """exchange_legs plus, per leg, what the bot would see now. The books are read as the bot reads
+    them (``preview_books``): one book summary for the smile, the legs' own books for their sizes. An
+    OKX leg is priced as the bot prices it: Deribit's spline and index, OKX's book."""
+    legs, skipped = exchange_legs(trades, asset)
     hedges = [x for x in legs if x.get("kind") == "perp"]
     perp_fn = perp_fn or perp.production_book
     legs = [x for x in legs if x.get("kind") != "perp"]
     now = time.time()
-    names = await listed_fn(asset) if legs else set()
+    names = {"deribit": await listed_fn(asset) if any(x["venue"] == "deribit" for x in legs) else set(),
+             "okx": await okx_listed_fn(asset) if any(x["venue"] == "okx" for x in legs) else set()}
     ok = []
     for leg in legs:
-        if leg["instrument"] not in names:
+        if leg["instrument"] not in names[leg["venue"]]:
             skipped.append({"trade": " + ".join(leg["sources"]),
-                            "reason": f"{leg['instrument']} is not listed on Deribit (an interpolated expiry or strike?)"})
+                            "reason": f"{leg['instrument']} is not listed on {VENUES[leg['venue']]} "
+                                      f"(an interpolated expiry or strike?)"})
             continue
         exp = parse_exp(leg["instrument"].split("-")[1]).timestamp()
         leg["expires_in_h"] = round((exp - now) / 3600, 1)
@@ -144,8 +168,12 @@ async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5,
     if ok:
         books = await (books_fn or preview_books)(sorted({x["instrument"].split("-")[1] for x in ok}),
                                                   sorted({x["instrument"] for x in ok}))
+        on_okx = sorted({x["instrument"] for x in ok if x["venue"] == "okx"})
+        okx_books = await okx_books_fn(on_okx) if on_okx else {}
         for leg in ok:
-            leg.update(_price_now(leg, books.get(leg["instrument"].split("-")[1], []), now, start_vp, fits))
+            expiry_books = books.get(leg["instrument"].split("-")[1], [])
+            leg.update(_price_now(leg, expiry_books, now, start_vp, fits,
+                                  _okx_book(leg["instrument"], expiry_books, okx_books) if leg["venue"] == "okx" else None))
     warnings = fit_warnings(fits)
     for leg in ok:
         if leg["instrument"].split("-")[1] in {w["expiry"] for w in warnings}:
@@ -234,12 +262,24 @@ def fit_warnings(fits: dict[str, tuple]) -> list[dict]:
     return out
 
 
-def _price_now(leg: dict, books: list[dict], now: float, start_vp: float, fits: dict[str, tuple]) -> dict:
-    """fits: {expiry: (otm_quotes, spline_smile)}, filled on first use and shared by the legs."""
+def _okx_book(name: str, books: list[dict], okx_books: dict[str, dict]) -> dict:
+    """OKX's book for an OKX leg, with Deribit's index (its own strike's, else the expiry's), as the bot has it;
+    an empty dict when OKX shows none."""
+    b = okx_books.get(name)
+    S = next((x.get("estimated_delivery_price") for x in books if x["instrument_name"] == name), None) \
+        or next((x["estimated_delivery_price"] for x in books if x.get("estimated_delivery_price")), None)
+    return b | {"estimated_delivery_price": S} if b and S else {}
+
+
+def _price_now(leg: dict, books: list[dict], now: float, start_vp: float, fits: dict[str, tuple],
+               venue_book: dict | None = None) -> dict:
+    """fits: {expiry: (otm_quotes, spline_smile)}, filled on first use and shared by the legs. ``venue_book``:
+    an OKX leg's book (_okx_book), whose touch is costed against the spline of Deribit's ``books``."""
     expiry = leg["instrument"].split("-")[1]
-    book = next((b for b in books if b["instrument_name"] == leg["instrument"]), None)
-    if book is None:
-        return {"note": "no book to price against"}
+    book = venue_book if venue_book is not None else next(
+        (b for b in books if b["instrument_name"] == leg["instrument"]), None)
+    if not book:
+        return {"note": f"no {VENUES.get(leg.get('venue', 'deribit'), '')} book to price against".replace("  ", " ")}
     if expiry not in fits:
         q = otm_quotes(expiry, books, dt.datetime.fromtimestamp(now, dt.timezone.utc))
         fits[expiry] = (q, spline_smile(q) if q is not None else None)

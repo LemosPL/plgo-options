@@ -89,6 +89,7 @@ class ThresholdOrder:
     status: str = "working"
     leftover_rfq: bool = False  # at the deadline, the remainder goes out as a Block RFQ (leftovers.py)
     hedge_of: tuple[int, ...] = ()  # a perp hedge: the option orders whose fills it keeps pace with (perp.py)
+    venue: str = "deribit"  # where it trades: "deribit" or "okx" (OKX options; the perp hedge stays on Deribit)
 
     @property
     def is_perp(self) -> bool:
