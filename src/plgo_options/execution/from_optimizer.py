@@ -288,7 +288,7 @@ def _price_now(leg: dict, books: list[dict], now: float, start_vp: float, fits: 
         return {"note": "no book to price against"}
     fair = spline_fair(q, float(leg["instrument"].split("-")[2]), leg["instrument"].split("-")[3], smile)
     o = ThresholdOrder(0, leg["instrument"], leg["side"], leg["qty"], 0, now, now + 12 * 3600, start_vp, start_vp,
-                       start_vp, leg["qty"])
+                       start_vp, leg["qty"], venue=leg.get("venue", "deribit"))   # its venue's fee
     depth = BookDepth(leg["instrument"], [tuple(x) for x in book.get("bids") or []],
                       [tuple(x) for x in book.get("asks") or []])
     d = decide(o, now, fair, book["estimated_delivery_price"], depth)

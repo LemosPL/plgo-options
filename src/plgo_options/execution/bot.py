@@ -25,10 +25,12 @@ with their fills.
 
 Venues. An option order trades on Deribit or on OKX (``ThresholdOrder.venue``). An OKX order
 is priced like a Deribit one, off Deribit's spline and index, which are the reference market,
-but decides on and takes OKX's own book (okx_market.py), with Deribit's fee schedule until
-OKX's is in. Its "testnet" mode is OKX demo trading (okx.py); OKX production is not enabled.
-The perp hedge stays on Deribit whatever its options' venue. Day caps, halts and the 2-minute
-rest after a fill are per mode and instrument name, shared by the two venues.
+but decides on and takes OKX's own book (okx_market.py), net of OKX's taker fee (the demo
+account's own rate on testnet, OKX's regular one in paper), and is margin-checked on creation
+against the OKX account (rails.margin_check through okx.py). Its "testnet" mode is OKX demo
+trading (okx.py); OKX production is not enabled. The perp hedge stays on Deribit whatever its
+options' venue. Day caps, halts and the 2-minute rest after a fill are per mode and instrument
+name, shared by the two venues.
 
 After a fill the bot keeps coming back, working orders or not, until its markouts are taken
 (markouts.py: the market 5 s to 1 h after each fill, recorded at the start of each pass).
@@ -62,14 +64,14 @@ import httpx
 
 from plgo_options.agents.store import kill_switch_on
 from plgo_options.market_data.deribit_quotes import QuoteFeed
-from plgo_options.pricing.exchange_quotes import deribit_option_fee_usd
+from plgo_options.pricing.exchange_quotes import option_fee_usd
 from plgo_options.pricing.smile_fit import fit_error, otm_quotes, spline_fair, spline_smile
 
 from . import leftovers, markouts, okx_market, perp, rails, store
 from .models import BookDepth, BookTop, OrderIntent, OrderStatus
 from .deribit import ConnectorError, testnet_connector
 from .okx import demo_connector as okx_demo_connector
-from .paper import PaperConnector, deribit_option_fee
+from .paper import PaperConnector, deribit_option_fee, okx_option_fee
 from .threshold import MARKET_LOOKBACK, MAX_FIT_ERROR, QTY_STEP, ThresholdOrder, decide, market_vp
 
 LOCK, LOCK_TTL = "exec_tick", 120.0
@@ -201,6 +203,17 @@ async def _tick(o: ThresholdOrder, now: float, action: str, record: bool, **kw) 
         await store.add_tick(o.id, now, action, **kw)
 
 
+async def _okx_rate(o: ThresholdOrder) -> float | None:
+    """The OKX demo account's option taker rate for an OKX testnet order (the connector reads it hourly); None
+    (OKX's regular rate, exchange_quotes.OKX_OPTION_TAKER) in paper, for a Deribit order, or if it cannot be read."""
+    if o.venue != "okx" or o.mode == "paper":
+        return None
+    try:
+        return await connector_for(o).taker_rate()
+    except ConnectorError:
+        return None
+
+
 async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool,
                 market: float | None = None) -> dict[str, Any]:
     if isinstance(priced, str):
@@ -209,7 +222,8 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
     fair, book = priced
     S = book["estimated_delivery_price"]
     depth = _depth(book)
-    d = decide(o, now, fair, S, depth, market=market)
+    rate = await _okx_rate(o)
+    d = decide(o, now, fair, S, depth, market=market, fee_rate=rate)
     ctx = dict(theta_vp=d.theta_vp, theta_usd=d.theta_usd, best_cost=d.best_cost, fair_usd=fair["fair"],
                iv=fair["iv"], vega=fair["vega"], S=S)
     if d.action != "take":
@@ -224,7 +238,8 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
         async def levels(_: str) -> BookDepth:
             return depth
 
-        conn = PaperConnector(top, fee_fn=deribit_option_fee, clock=lambda: now, depth=levels)
+        fee_fn = okx_option_fee(rate) if o.venue == "okx" else deribit_option_fee
+        conn = PaperConnector(top, fee_fn=fee_fn, clock=lambda: now, depth=levels)
         qty, cut = d.qty, ""
     else:  # a venue: the rails first (rails.py)
         if halt := (await store.halts()).get(o.mode):
@@ -275,9 +290,9 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
     mid = (bid + ask) / 2 if bid and ask else None
     for f in st.fills:
         usd = f.price * S
-        # The fee per contract, which the cost per contract carries: paper, Deribit's rate; on a venue,
+        # The fee per contract, which the cost per contract carries: paper, the venue's schedule; on a venue,
         # what it charged for the whole fill (ETH) over the fill's contracts. fee_usd stays the fill's total.
-        fee_per = deribit_option_fee_usd(S, usd) if o.mode == "paper" else f.fee * S / f.qty
+        fee_per = option_fee_usd(o.venue, S, usd, rate) if o.mode == "paper" else f.fee * S / f.qty
         # a fresh paper connector each pass restarts its ids: key paper fills by the intent too
         fills.append(dict(ts=now if o.mode == "paper" else (f.ts or now), intent_id=f.intent_id,
                           trade_id=f"{f.intent_id}/{f.trade_id}" if o.mode == "paper" else f.trade_id,

@@ -9,10 +9,12 @@ is live, and an ``expTime`` past which an order is not taken.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
+import math
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -40,6 +42,9 @@ class FakeOKX:
         self.lose_response_of: set[str] = set()  # the order lands, the answer doesn't arrive
         self.drop_order = False  # with lose_response_of: the order never landed
         self.rest = False  # limit orders don't cross: they rest
+        self.acct_lv = "2"
+        self.max_sell = "100"  # contracts
+        self.pos = "-25"  # contracts held in INST
 
     def clock(self) -> float:
         return self.now
@@ -103,15 +108,36 @@ class FakeOKX:
     # -- private ------------------------------------------------------------------
 
     def account_config(self, *_):
-        return self._ok("0", [{"perm": self.perm, "acctLv": "2", "posMode": "net_mode"}])
+        return self._ok("0", [{"perm": self.perm, "acctLv": self.acct_lv, "posMode": "net_mode"}])
 
     def account_balance(self, *_):
+        if self.acct_lv != "2":   # multi-currency / portfolio margin: margins at account level, USD
+            return self._ok("0", [{"totalEq": "5200", "adjEq": "5000", "imr": "1000", "mmr": "700", "details": [
+                {"ccy": "ETH", "eq": "2", "imr": "", "mmr": "", "availEq": ""}]}])
         return self._ok("0", [{"totalEq": "5000", "imr": "", "mmr": "", "details": [
             {"ccy": "ETH", "eq": "3.5", "imr": "0.4", "mmr": "0.3", "availEq": "3.1"}]}])
 
     def account_positions(self, *_):
-        return self._ok("0", [{"instId": INST, "pos": "-25", "avgPx": "0.03", "deltaBS": "-0.8"},
+        return self._ok("0", [{"instId": INST, "pos": self.pos, "avgPx": "0.03", "deltaBS": "-0.8"},
                               {"instId": INST, "pos": "0", "avgPx": "", "deltaBS": ""}])
+
+    def account_trade_fee(self, _r, params, _b):
+        assert params == {"instType": "OPTION", "instFamily": "ETH-USD"}
+        return self._ok("0", [{"instType": "OPTION", "level": "Lv1", "taker": "", "maker": "",
+                               "feeGroup": [{"taker": "-0.0003", "maker": "-0.0002", "groupId": "1"}]}])
+
+    def account_max_size(self, _r, params, _b):
+        assert params["instId"] == INST and params["tdMode"] == "cross" and float(params["px"]) > 0
+        return self._ok("0", [{"instId": INST, "ccy": "ETH", "maxBuy": "500", "maxSell": self.max_sell}])
+
+    def account_position_builder(self, _r, _p, body):
+        assert body["acctLv"] == "4" and body["inclRealPosAndEq"] is True
+        assert body["simPos"] == [{"instId": INST, "pos": "-20", "avgPx": "0.0262"}]
+        return self._ok("0", [{"eq": "5000", "totalImr": "1500", "totalMmr": "1000"}])
+
+    def market_index_tickers(self, _r, params, _b):
+        assert params == {"instId": "ETH-USD"}
+        return self._ok("0", [{"instId": "ETH-USD", "idxPx": "2500"}])
 
     def trade_order(self, request, params, body):
         if request.method == "POST":
@@ -340,3 +366,59 @@ async def test_refuses_withdraw_keys_and_production(fake):
     assert not placements(fake)
     with pytest.raises(ConnectorError, match="production"):
         OKXConnector(KEY, SECRET, PASS, demo=False)
+
+
+def test_taker_rate_is_the_accounts_read_hourly(fake):
+    c = connector(fake)
+    assert asyncio.run(c.taker_rate()) == pytest.approx(0.0003)      # OKX's -0.0003: a fee charged
+    asyncio.run(c.taker_rate())
+    assert sum(p == "/api/v5/account/trade-fee" for _, p, _ in fake.calls) == 1
+    fake.now += 3601
+    asyncio.run(c.taker_rate())
+    assert sum(p == "/api/v5/account/trade-fee" for _, p, _ in fake.calls) == 2
+
+
+def test_margin_state_in_eth_per_account_mode(fake):
+    c = connector(fake)
+    assert asyncio.run(c.margin_state()) == {"margin_model": "okx_futures", "available_funds": 3.1,
+                                             "initial_margin": 0.4, "equity": 3.5}
+    fake.acct_lv = "4"
+    c = connector(fake)
+    m = asyncio.run(c.margin_state())                                   # USD at account level, over the index
+    assert m["margin_model"] == "okx_pm"
+    assert (m["available_funds"], m["initial_margin"], m["equity"]) == pytest.approx((1.6, 0.4, 2.0))
+
+
+def test_order_margin_buy_pays_premium_sell_from_max_size(fake):
+    c = connector(fake)
+    assert asyncio.run(c.order_margin(NAME, "buy", 2.0, 0.03)) == pytest.approx(0.06)
+    # 3.1 ETH available over 100 contracts (10 ETH) to open: 0.31 ETH per ETH sold; we hold a short
+    assert asyncio.run(c.order_margin(NAME, "sell", 2.0, 0.03)) == pytest.approx(0.62)
+    fake.pos = "40"                                                     # a long: the first 40 contracts close it
+    assert asyncio.run(c.order_margin(NAME, "sell", 2.0, 0.03)) == pytest.approx(2 * 3.1 / 6.0)
+    fake.max_sell = "30"
+    assert asyncio.run(c.order_margin(NAME, "sell", 2.0, 0.03)) == math.inf
+
+
+def test_simulate_margin_through_the_position_builder(fake):
+    fake.acct_lv = "4"
+    c = connector(fake)
+    r = asyncio.run(c.simulate_margin({NAME: -2.0}))
+    assert r == {"projected_initial_margin": pytest.approx(0.6)}       # $1,500 at $2,500
+
+
+def test_rails_margin_check_on_okx(fake, monkeypatch):
+    from plgo_options.execution import rails
+
+    async def no_sleep(_):
+        pass
+    monkeypatch.setattr(rails, "SLEEP", no_sleep)
+    c = connector(fake)
+    ok = asyncio.run(rails.margin_check("testnet", [{"instrument": NAME, "side": "sell", "qty": 5.0}], [], conn=c))
+    # held -2.5 ETH: the 5 sold all open, at 0.31 ETH each
+    assert ok["ok"] and ok["need"] == pytest.approx(1.55) and ok["available"] == pytest.approx(3.1)
+    big = asyncio.run(rails.margin_check("testnet", [{"instrument": NAME, "side": "sell", "qty": 10.0}], [], conn=c))
+    assert not big["ok"] and "3.1 ETH available" in big["detail"]
+    gone = asyncio.run(rails.margin_check("testnet", [{"instrument": "ETH-25DEC26-9999-C", "side": "buy",
+                                                       "qty": 1.0}], [], conn=c))
+    assert gone["ok"] and gone["unlisted"] == ["ETH-25DEC26-9999-C"]

@@ -158,8 +158,25 @@ def deribit_option_fee_usd(S: float, price_usd: float) -> float:
 FEE_VENUES = ("deribit", "okx")
 
 
-def option_fee_usd(venue: str, S: float, price_usd: float) -> float:
-    """An exchange's option taker fee per 1-ETH contract. OKX: Deribit's schedule
-    (0.03% of the underlying, capped at 12.5% of the price) until PLGO's OKX fee tier
-    is known -- a placeholder to confirm against OKX's schedule."""
-    return deribit_option_fee_usd(S, price_usd) if str(venue).strip().lower() in FEE_VENUES else 0.0
+# OKX's option taker fee, a rate on the underlying (per 1-ETH-equivalent: 0.03% x S), capped at a share of
+# the option's price. OKX_OPTION_TAKER is its regular-user (Lv1) rate as we know it; on a venue the bot reads
+# the account's own rate (okx.OKXConnector.taker_rate, GET /api/v5/account/trade-fee), which replaces it.
+# OKX_OPTION_FEE_CAP assumes OKX caps like Deribit: neither is confirmed against OKX's published schedule.
+OKX_OPTION_TAKER = 0.0003
+OKX_OPTION_FEE_CAP = 0.125
+
+
+def okx_option_fee_usd(S: float, price_usd: float, rate: float | None = None) -> float:
+    """OKX's option taker fee per 1-ETH contract equivalent (ten 0.1-ETH contracts): ``rate`` (the
+    account's, else OKX_OPTION_TAKER) of the underlying, capped at OKX_OPTION_FEE_CAP of the price."""
+    r = OKX_OPTION_TAKER if rate is None else rate
+    return min(r * S, OKX_OPTION_FEE_CAP * price_usd) if math.isfinite(price_usd) else 0.0
+
+
+def option_fee_usd(venue: str, S: float, price_usd: float, rate: float | None = None) -> float:
+    """An exchange's option taker fee per 1-ETH contract: Deribit's, or OKX's (okx_option_fee_usd, at
+    ``rate`` when the account's is known); 0 for a venue with no taker fee."""
+    v = str(venue).strip().lower()
+    if v == "okx":
+        return okx_option_fee_usd(S, price_usd, rate)
+    return deribit_option_fee_usd(S, price_usd) if v in FEE_VENUES else 0.0

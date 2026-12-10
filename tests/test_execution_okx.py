@@ -104,6 +104,10 @@ def test_bot_sends_okx_testnet_orders_to_okx_demo_and_refuses_okx_live(tmp_path,
     run = _db(tmp_path, "okx_testnet.db")
     okx = _FakeVenue()
     okx.fill = 12.0
+
+    async def taker_rate():
+        return 0.0003
+    okx.taker_rate = taker_rate
     monkeypatch.setattr(bot, "okx_demo_connector", lambda: okx)
 
     def deribit():
@@ -162,7 +166,26 @@ def test_okx_book_missing_or_okx_down_leaves_deribit_orders_trading(tmp_path):
     run(body)
 
 
-def test_routes_check_okx_orders_and_leave_them_out_of_deribits_margin(tmp_path, monkeypatch):
+class _OkxMargin:
+    """The OKX demo account as rails.margin_check reads it: 2 ETH available, a buy's margin its premium."""
+
+    async def margin_state(self):
+        return {"margin_model": "okx_futures", "available_funds": 2.0, "initial_margin": 0.0}
+
+    async def positions(self):
+        return []
+
+    async def book(self, name):
+        from plgo_options.execution.models import BookTop
+        if name != NAME:
+            raise ConnectorError(f"{name}: not listed on OKX")
+        return BookTop(name, 0.029, 0.031, 10.0, 10.0, 0.03, NOW)
+
+    async def order_margin(self, name, side, amount, price):
+        return amount * price if side == "buy" else amount * 0.1
+
+
+def test_routes_check_okx_orders_and_margin_them_on_the_okx_account(tmp_path, monkeypatch):
     run = _db(tmp_path, "okx_routes.db")
 
     async def listed(_):
@@ -172,6 +195,11 @@ def test_routes_check_okx_orders_and_leave_them_out_of_deribits_margin(tmp_path,
     def no_margin_check(mode):
         raise AssertionError("OKX orders do not go through Deribit's margin check")
     monkeypatch.setattr("plgo_options.execution.rails.venue", no_margin_check)
+    monkeypatch.setattr(routes, "okx_demo_connector", _OkxMargin)
+
+    async def no_sleep(_):
+        pass
+    monkeypatch.setattr("plgo_options.execution.rails.SLEEP", no_sleep)
     req = Request({"type": "http", "headers": [], "session": {}})
     mk = lambda **kw: routes.OrderCreate(**({"instrument": NAME, "side": "buy", "qty": 10, "hours": 12,  # noqa: E731
                                              "venue": "okx", "mode": "testnet", "confirmed": True} | kw))
@@ -189,12 +217,33 @@ def test_routes_check_okx_orders_and_leave_them_out_of_deribits_margin(tmp_path,
             await routes.create(mk(instrument="ETH-25DEC26-2450-C"), req)
         with pytest.raises(HTTPException, match="perp hedge trades on Deribit"):
             await routes.create(mk(instrument="ETH-PERPETUAL"), req)
-        made = await routes.create(mk(), req)
+        made = await routes.create(mk(), req)                       # 10 x 0.03 = 0.3 ETH of 1.8 usable
         assert made["order"]["venue"] == "okx" and made["order"]["mode"] == "testnet"
-        paper = await routes.create(mk(mode="paper", confirmed=False), req)
-        assert paper["order"]["venue"] == "okx"
+        with pytest.raises(HTTPException, match=r"not enough margin on OKX demo.*1 open testnet order"):
+            await routes.create(mk(qty=55), req)                    # 1.65 + the open order's 0.3 > 1.8
+        out = await routes.create_batch(routes.Batch(orders=[mk(qty=40)]), req)
+        assert out.get("error") is None and len(out["created"]) == 1  # 1.2 + 0.3 fits
+        paper = await routes.create(mk(mode="paper", confirmed=False, qty=1000), req)
+        assert paper["order"]["venue"] == "okx"                     # paper: no margin check
         assert (await routes.status())["modes"]["okx_testnet"] is True
     run(body)
+
+
+def test_okx_orders_cost_okx_fee_at_the_accounts_rate():
+    from plgo_options.execution.threshold import ThresholdOrder, decide
+    from plgo_options.execution.models import BookDepth
+    from plgo_options.pricing.exchange_quotes import okx_option_fee_usd, option_fee_usd
+    assert okx_option_fee_usd(3000, 100) == pytest.approx(0.9)               # 0.03% x S
+    assert okx_option_fee_usd(3000, 4) == pytest.approx(0.5)                 # capped at 12.5% of the price
+    assert okx_option_fee_usd(3000, 100, rate=0.0002) == pytest.approx(0.6)  # the account's rate
+    assert option_fee_usd("okx", 3000, 100, 0.0005) == pytest.approx(1.5)
+    assert option_fee_usd("deribit", 3000, 100, 0.0005) == pytest.approx(0.9)  # Deribit ignores an OKX rate
+    fair = {"fair": 90.0, "vega": 5.0, "iv": 0.6, "inside": True}
+    depth = BookDepth(NAME, [(0.029, 10.0)], [(0.03, 10.0)])
+    mk = lambda venue: ThresholdOrder(1, NAME, "buy", 5, 0, NOW, NOW + H, 0.5, 0.7, 0.9, 5, venue=venue)  # noqa: E731
+    base = decide(mk("deribit"), NOW, fair, 3000, depth).best_cost
+    assert decide(mk("okx"), NOW, fair, 3000, depth).best_cost == pytest.approx(base)
+    assert decide(mk("okx"), NOW, fair, 3000, depth, fee_rate=0.0005).best_cost == pytest.approx(base + 0.6)
 
 
 def test_connector_for_never_sends_okx_live():

@@ -193,7 +193,7 @@ async def margin_check(mode: str, orders: list[dict[str, Any]], open_orders: lis
             if name not in marks:
                 marks[name] = (await paced(conn.book, name)).mark
         except (ConnectorError, DeribitError) as ex:
-            if "not found" in str(ex).lower() or "not open" in str(ex).lower():
+            if any(w in str(ex).lower() for w in ("not found", "not open", "not listed")):   # Deribit; OKX
                 unlisted.append(name)
                 continue
             raise

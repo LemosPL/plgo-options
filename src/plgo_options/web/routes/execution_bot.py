@@ -36,6 +36,7 @@ from plgo_options.config import SIGNALS_TOKEN
 from plgo_options.execution import bot, from_optimizer, leftovers, markouts, okx_market, perp, rails, rfq, rfq_desk
 from plgo_options.execution.deribit import ConnectorError, testnet_configured
 from plgo_options.execution.okx import demo_configured as okx_demo_configured
+from plgo_options.execution.okx import demo_connector as okx_demo_connector
 from plgo_options.execution import store
 from plgo_options.market_data.smile_recorder import RateLimited
 from plgo_options.pricing.smile_fit import parse_exp
@@ -196,26 +197,32 @@ async def _create(req: OrderCreate, by: str, now: float, hedge_of: list[int] | N
 
 async def _margin(orders: list[OrderCreate]) -> tuple[list[OrderCreate], list[dict], str | None]:
     """(the orders the venue lists, the ones it does not with their reason, why none can go or None): the
-    margin check of rails.margin_check for a testnet or live batch, all of one mode; paper passes. Deribit's
-    orders only: OKX's go unchecked (no pre-trade margin check yet; an order OKX cannot margin is refused by
-    OKX and pauses, bot._blocking)."""
+    margin check of rails.margin_check for a testnet or live batch, all of one mode; paper passes. Each venue's
+    orders are checked against its own account with its own open orders: Deribit's, and OKX's on the OKX demo
+    account (okx.OKXConnector's margin methods). Either one short and nothing is created."""
     mode = orders[0].mode if orders else "paper"
-    okx = [o for o in orders if o.venue == "okx"]
-    orders = [o for o in orders if o.venue != "okx"]
     if mode == "paper" or not orders:
-        return orders + okx, [], None
-    open_ = [o for o in await store.list_orders(1000) if o["mode"] == mode and o.get("venue", "deribit") != "okx"
+        return orders, [], None
+    open_ = [o for o in await store.list_orders(1000) if o["mode"] == mode
              and o["status"] in (store.WORKING, store.PAUSED)]
-    try:
-        m = await rails.margin_check(mode, [o.model_dump() for o in orders], open_)
-    except ConnectorError as e:
-        return [], [], f"could not check the {mode} account's margin, nothing created: {e}"
-    keep = [o for o in orders if o.instrument not in m["unlisted"]] + okx
-    refused = [{"instrument": o.instrument, "reason": f"{o.instrument} is not listed on {mode}"}
-               for o in orders if o.instrument in m["unlisted"]]
-    if not m["ok"]:
-        return [], refused, (f"not enough margin, nothing created: the batch {m['detail']}. "
-                             f"Shrink it, or free margin (close or reduce a position, cancel an open order)")
+    keep, refused = [], []
+    for v in ("deribit", "okx"):
+        mine = [o for o in orders if o.venue == v]
+        if not mine:
+            continue
+        name = "OKX demo" if v == "okx" else f"Deribit {mode}"
+        try:
+            conn = okx_demo_connector() if v == "okx" else None   # OKX: demo only (_check)
+            m = await rails.margin_check(mode, [o.model_dump() for o in mine],
+                                         [o for o in open_ if o.get("venue", "deribit") == v], conn=conn)
+        except ConnectorError as e:
+            return [], [], f"could not check the {name} account's margin, nothing created: {e}"
+        keep += [o for o in mine if o.instrument not in m["unlisted"]]
+        refused += [{"instrument": o.instrument, "reason": f"{o.instrument} is not listed on {name}"}
+                    for o in mine if o.instrument in m["unlisted"]]
+        if not m["ok"]:
+            return [], refused, (f"not enough margin on {name}, nothing created: the batch {m['detail']}. "
+                                 f"Shrink it, or free margin (close or reduce a position, cancel an open order)")
     return keep, refused, None
 
 

@@ -8,7 +8,7 @@ The cost of taking one book level, USD per contract, is
 with fair from smile_fit.spline_fair: the arbitrage-free smoothing spline through
 the expiry's out-of-the-money vols, every strike included (the traded one too), each at
 its mid moved toward the thinner side by 0.15 x the size imbalance x the half-spread
-(smile_fit.MICRO_KAPPA). The fee is Deribit's (pricing.exchange_quotes.deribit_option_fee_usd).
+(smile_fit.MICRO_KAPPA). The fee is the order's venue's (pricing.exchange_quotes.option_fee_usd: Deribit's, or OKX's).
 
 The threshold is in vol points (x the option's vega = USD), so one setting carries
 across strikes and expiries. It ramps linearly from ``start_vp`` when the order is
@@ -35,10 +35,12 @@ only, a ramp of 0.5 -> 0.7 vol points cost ~$1.80 per contract, filled in ~8 h, 
 
 from __future__ import annotations
 
+import functools
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from plgo_options.pricing.exchange_quotes import deribit_option_fee_usd
+from plgo_options.pricing.exchange_quotes import deribit_option_fee_usd, option_fee_usd
 
 from .models import BookDepth, Side
 
@@ -139,11 +141,18 @@ def threshold_vp(o: ThresholdOrder, now: float, market: float | None = None) -> 
     return th if market is None else max(th, min(market, o.hard_vp))
 
 
-def level_cost(side: Side, price_eth: float, S: float, fair_usd: float) -> float:
-    """USD per contract of taking one level, fee included; S converts ETH prices to USD."""
+def level_cost(side: Side, price_eth: float, S: float, fair_usd: float,
+               fee_fn: Callable[[float, float], float] = deribit_option_fee_usd) -> float:
+    """USD per contract of taking one level, fee included (``fee_fn(S, price_usd)``, the venue's); S converts
+    ETH prices to USD."""
     usd = price_eth * S
     edge = usd - fair_usd if side == "buy" else fair_usd - usd
-    return edge + deribit_option_fee_usd(S, usd)
+    return edge + fee_fn(S, usd)
+
+
+
+def _fee(venue: str, rate: float | None, S: float, price_usd: float) -> float:
+    return option_fee_usd(venue, S, price_usd, rate)
 
 
 @dataclass(frozen=True)
@@ -159,19 +168,21 @@ class Decision:
 
 
 def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
-           qty_step: float = QTY_STEP, market: float | None = None) -> Decision:
-    """What to take on this pass. ``fair`` is smile_fit.spline_fair's dict; ``market`` is market_vp's."""
+           qty_step: float = QTY_STEP, market: float | None = None, fee_rate: float | None = None) -> Decision:
+    """What to take on this pass. ``fair`` is smile_fit.spline_fair's dict; ``market`` is market_vp's. The fee
+    is the order's venue's (exchange_quotes.option_fee_usd), at ``fee_rate`` when the account's is known."""
+    fee_fn = functools.partial(_fee, o.venue, fee_rate)
     th_vp = threshold_vp(o, now, market)
     th = th_vp * fair["vega"]
     levels = book.asks if o.side == "buy" else book.bids
     levels = [(p, a) for p, a in levels if p and a and a > 0]
     if not levels:
         return Decision("no_book", th_vp, th, None, detail=f"no {'offer' if o.side == 'buy' else 'bid'}")
-    costs = [(p, a, level_cost(o.side, p, S, fair["fair"])) for p, a in levels]
+    costs = [(p, a, level_cost(o.side, p, S, fair["fair"], fee_fn)) for p, a in levels]
     best = costs[0][2]
     if TICK_FLOOR == "always" or (TICK_FLOOR == "final" and now >= o.deadline_ts - final_stretch(o.created_ts, o.deadline_ts)):
         p0 = levels[0][0]
-        th = max(th, deribit_option_fee_usd(S, p0 * S) + tick_eth(p0) * S)
+        th = max(th, fee_fn(S, p0 * S) + tick_eth(p0) * S)
     if not fair["inside"]:  # the spline extrapolates past its last strike: no fair value to trust
         return Decision("outside", th_vp, th, best, detail="strike outside the spline's quoted range")
     top, size, _ = costs[0]  # the top of the book only: never walk down the levels

@@ -1243,7 +1243,7 @@ def test_a_venue_batch_the_account_cannot_margin_is_not_created_at_all(tmp_path,
                                                            mk("ETH-25DEC26-1670-P", "sell", 10),
                                                            mk("ETH-PERPETUAL", "buy", 34)]), req)
         assert len(r["created"]) == 3 and "error" not in r
-        assert r["refused"] == [{"instrument": "ETH-25DEC26-1670-P", "reason": "ETH-25DEC26-1670-P is not listed on testnet"}]
+        assert r["refused"] == [{"instrument": "ETH-25DEC26-1670-P", "reason": "ETH-25DEC26-1670-P is not listed on Deribit testnet"}]
         assert r["hedge"]["to"] == "buy 35"                           # the 10 short puts' +1 ETH no longer hedged
         assert (NAME, "buy", 100) not in v.asked
         # the open orders' remainders count too: 350 more puts no longer fit

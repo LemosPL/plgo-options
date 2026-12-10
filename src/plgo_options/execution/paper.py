@@ -16,7 +16,7 @@ between calls, so repeated takes see the same liquidity again: optimistic.
 
 Fees come from ``fee_fn``; the default is a flat rate on qty x price, a
 placeholder until it is checked against Deribit's current fee schedule;
-``deribit_option_fee`` is Deribit's option taker fee.
+``deribit_option_fee`` is Deribit's option taker fee, ``okx_option_fee`` OKX's.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ import itertools
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+from plgo_options.pricing.exchange_quotes import OKX_OPTION_FEE_CAP, OKX_OPTION_TAKER
 
 from .models import (
     AccountState,
@@ -52,6 +54,16 @@ def deribit_option_fee(_instrument: str, qty: float, price: float, _maker: bool)
     """Deribit's option fee in ETH: 0.03% of the underlying per contract, capped at
     12.5% of the option price (price in ETH, so the underlying is 1)."""
     return qty * min(0.0003, 0.125 * price)
+
+
+def okx_option_fee(rate: float | None = None) -> FeeFn:
+    """OKX's option taker fee in ETH (pricing.exchange_quotes.okx_option_fee_usd with the underlying at 1),
+    at ``rate`` (the account's) or OKX's regular rate; qty in ETH."""
+    r = OKX_OPTION_TAKER if rate is None else rate
+
+    def fee(_instrument: str, qty: float, price: float, _maker: bool) -> float:
+        return qty * min(r, OKX_OPTION_FEE_CAP * price)
+    return fee
 
 
 def deribit_quotes(client: Any) -> QuoteSource:

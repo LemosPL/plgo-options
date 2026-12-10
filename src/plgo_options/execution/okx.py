@@ -26,6 +26,11 @@ What OKX's API changes against Deribit:
     ``market`` goes out as an IOC limit at the worst price allowed by
     ``max_slippage_bps``, as on Deribit.
 
+Margin and fees for the bot: ``margin_state``, ``order_margin`` and
+``simulate_margin`` are what rails.margin_check calls on Deribit's connector,
+here in ETH from OKX's balance, max-size and position builder; ``taker_rate`` is
+the account's option taker rate (pricing.exchange_quotes.okx_option_fee_usd).
+
 The order id this connector returns is ``<instId>:<ordId>``, because every
 OKX order call needs the instrument as well as the id.
 
@@ -43,6 +48,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import time
 from collections import defaultdict
@@ -105,6 +111,8 @@ _ORDER_NOT_FOUND = "51603"
 _ALREADY_CLOSED = {"51400", "51401", "51402"}  # cancel of a filled / cancelled / finished order
 _DUPLICATE_CLORDID = "51016"
 _NO_INSTRUMENT = "51001"  # checked live, 8 Dec 2026
+# GET /api/v5/account/config acctLv -> rails.margin_check's margin model ("pm" last: portfolio margin)
+_MARGIN_MODELS = {"2": "okx_futures", "3": "okx_multi_currency", "4": "okx_pm"}
 
 _FILL_EPSILON = 1e-9
 _PAGE = 100
@@ -191,6 +199,8 @@ class OKXConnector:
         self._by_intent: dict[str, str] = {}
         self._intent_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._doubts: dict[str, tuple[OrderIntent, float]] = {}
+        self._taker: tuple[float | None] | None = None   # the account's taker rate, read hourly
+        self._taker_until = 0.0
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> "OKXConnector":
@@ -348,6 +358,85 @@ class OKXConnector:
             out["error"] = str(exc)
             out["unreachable"] = isinstance(exc, TransportError)
         return out
+
+    # -- fees and margin (pre-trade) ---------------------------------------
+
+    async def taker_rate(self) -> float | None:
+        """The account's option taker rate on the underlying (e.g. 0.0003), from GET /api/v5/account/trade-fee,
+        re-read hourly; None if OKX does not give one. OKX sends a fee charged as a negative rate."""
+        if self._taker is not None and self._clock() < self._taker_until:
+            return self._taker[0]
+        rows = await self._request("GET", "/api/v5/account/trade-fee",
+                                   params={"instType": "OPTION", "instFamily": f"{self.currency}-USD"})
+        row = rows[0] if rows else {}
+        taker = _num(row.get("taker"))
+        if taker is None:   # the top-level rates are deprecated in favour of feeGroup
+            taker = next((_num(g.get("taker")) for g in row.get("feeGroup") or [] if _num(g.get("taker")) is not None), None)
+        rate = -taker if taker is not None and taker < 0 else None if taker is None else 0.0
+        self._taker, self._taker_until = (rate,), self._clock() + 3600
+        return rate
+
+    async def margin_state(self) -> dict[str, Any]:
+        """rails.margin_check's view of the account, in ETH: its margin model (okx_futures, okx_multi_currency,
+        okx_pm), funds available and initial margin in use. Under multi-currency or portfolio margin OKX keeps
+        margin at account level in USD: converted at OKX's ETH-USD index."""
+        config = await self._check_config()
+        lv = str(config.get("acctLv"))
+        rows = await self._request("GET", "/api/v5/account/balance", params={"ccy": self.currency})
+        top = rows[0] if rows else {}
+        detail = next((d for d in top.get("details") or [] if d.get("ccy") == self.currency), {})
+        model = _MARGIN_MODELS.get(lv, f"okx_{lv}")
+        if lv == "2":   # futures mode: each currency margins its own positions
+            return {"margin_model": model, "available_funds": _num(detail.get("availEq")) or _num(detail.get("availBal")) or 0.0,
+                    "initial_margin": _num(detail.get("imr")) or 0.0, "equity": _num(detail.get("eq")) or 0.0}
+        S = await self._index()
+        equity = _num(top.get("adjEq")) or _num(top.get("totalEq")) or 0.0
+        imr = _num(top.get("imr")) or 0.0
+        return {"margin_model": model, "available_funds": max(equity - imr, 0.0) / S,
+                "initial_margin": imr / S, "equity": equity / S}
+
+    async def order_margin(self, instrument: str, side: str, amount: float, price: float) -> float:
+        """The initial margin (ETH) of opening ``amount`` ETH of ``instrument`` at ``price`` (ETH). A buy pays its
+        premium. A sell's margin is read off GET /api/v5/account/max-size: what the account has available
+        over the most contracts it could sell to open, a long we hold (which a sell closes first) taken out;
+        inf when it can sell none."""
+        if side == "buy":
+            return amount * price
+        meta = await self._instrument(instrument)
+        if meta is None:
+            raise ConnectorError(f"{instrument}: not listed on OKX")
+        ct = _contract_eth(meta)
+        rows = await self._request("GET", "/api/v5/account/max-size",
+                                   params={"instId": to_okx(instrument), "tdMode": "cross", "px": _fmt(price)})
+        max_sell = (_num(rows[0].get("maxSell")) if rows else None) or 0.0
+        held = sum(p.size for p in await self.positions() if p.instrument == instrument)
+        opening = max_sell - max(held, 0.0) / ct
+        if opening <= 0:
+            return math.inf
+        return amount * (await self.margin_state())["available_funds"] / (opening * ct)
+
+    async def simulate_margin(self, positions: dict[str, float]) -> dict[str, Any]:
+        """Portfolio margin with ``positions`` (ETH, signed) added to the account's own, from OKX's position
+        builder (POST /api/v5/account/position-builder, at the marks): {"projected_initial_margin": ETH}.
+        UNVERIFIED on demo: rails.margin_check falls back to its sum if this fails."""
+        sim = []
+        for name, eth in positions.items():
+            meta = await self._instrument(name)
+            if meta is None:
+                raise ConnectorError(f"{name}: not listed on OKX")
+            mark = (await self.book(name)).mark
+            sim.append({"instId": to_okx(name), "pos": _fmt(eth / _contract_eth(meta)), "avgPx": _fmt(mark or 0.0)})
+        rows = await self._request("POST", "/api/v5/account/position-builder",
+                                   body={"acctLv": "4", "inclRealPosAndEq": True, "simPos": sim})
+        return {"projected_initial_margin": float(rows[0]["totalImr"]) / await self._index()}
+
+    async def _index(self) -> float:
+        rows = await self._request("GET", "/api/v5/market/index-tickers",
+                                   params={"instId": f"{self.currency}-USD"}, private=False)
+        S = _num(rows[0].get("idxPx")) if rows else None
+        if not S:
+            raise ConnectorError(f"no OKX {self.currency}-USD index price")
+        return S
 
     # -- placing --------------------------------------------------------------
 
