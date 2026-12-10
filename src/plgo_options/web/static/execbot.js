@@ -84,9 +84,10 @@
     const c = st.counts || {};
     const lt = st.last_tick || {};
     $("xb-cards").innerHTML =
-      card("Modes", ["Paper", st.modes && st.modes.testnet && "Testnet", st.modes && st.modes.live && "Live"].filter(Boolean).join(" · "),
-        [st.modes && st.modes.testnet ? used("testnet") : "no testnet key on this server", st.modes && st.modes.live ? used("live") : esc(st.live_note || ""),
-          `max ${fmt(cp.take_contracts)} contracts an IOC`].join(" · "), Object.keys(halts).length ? "color:var(--red)" : "")
+      card("Modes", ["Paper", st.modes && st.modes.testnet && "Testnet", st.modes && st.modes.okx_testnet && "OKX demo", st.modes && st.modes.live && "Live"].filter(Boolean).join(" · "),
+        [st.modes && st.modes.testnet ? used("testnet") : "no testnet key on this server", st.modes && st.modes.okx_testnet ? used("okx_testnet") : "",
+          st.modes && st.modes.live ? used("live") : esc(st.live_note || ""),
+          `max ${fmt(cp.take_contracts)} contracts an IOC`].filter(Boolean).join(" · "), Object.keys(halts).length ? "color:var(--red)" : "")
       + card("Kill switch", st.kill_switch ? "ON" : "off", st.kill_switch ? "nothing is sent while it is on" : "Agents page controls it",
         st.kill_switch ? "color:var(--red)" : "")
       + card("Last run", lt.ts ? when(lt.ts) : "—", lt.ts ? `${fmt(lt.n)} order(s) · ${fmt(lt.passes || 1)} pass(es) · ${fmt(lt.takes || 0)} take(s)${lt.quotes ? ` · quotes ${esc(lt.quotes)}` : ""}${lt.halted ? " · halted" : ""}${lt.failed ? ` · ${fmt(lt.failed)} failed (${esc(lt.error || "")})` : ""}` : "no run yet: is the scheduler job deployed?")
@@ -325,16 +326,22 @@
   // testnet and live orders are sent to Deribit: the server creates them only once confirmed
   function confirmVenue(orders, mode) {
     if (mode === "paper") return true;
-    const st = lastStatus || {}, cp = st.caps || {}, td = (st.today || {})[mode] || {};
-    const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL")).reduce((a, o) => a + o.qty, 0);
-    const left = Math.max(0, (cp.day_contracts || 0) - (td.contracts || 0));
+    const st = lastStatus || {}, cp = st.caps || {};
+    // each venue's account has its own daily caps: Deribit's under the mode, OKX's under "okx_<mode>"
+    const scopes = [...new Set(orders.map((o) => o.venue === "okx" ? `okx_${mode}` : mode))];
+    const capLines = scopes.map((s) => {
+      const td = (st.today || {})[s] || {}, name = s.startsWith("okx_") ? "OKX demo" : `Deribit ${mode}`;
+      const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL") && (o.venue === "okx") === s.startsWith("okx_"))
+        .reduce((a, o) => a + o.qty, 0);
+      const left = Math.max(0, (cp.day_contracts || 0) - (td.contracts || 0));
+      return `Today on ${name}: ${fmt(td.contracts || 0)} of ${fmt(cp.day_contracts)} contracts, $${fmt(td.premium_usd || 0)} of $${fmt(cp.day_premium_usd)} premium.`
+        + (total > left ? `\n${fmt(total)} option contracts there, ${fmt(left)} left under its cap: the bot stops at the cap, `
+          + "the rest waits for tomorrow's (UTC) or is left at the deadline." : "");
+    }).join("\n");
     const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}${o.venue === "okx" ? " (OKX demo)" : ""}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
     const where = orders.some((o) => o.venue === "okx") ? (mode === "live" ? "Deribit PRODUCTION (real money) and OKX" : "Deribit testnet and OKX demo trading")
       : `Deribit ${mode === "live" ? "PRODUCTION (real money)" : "testnet"}`;
-    const ok = confirm(`Send ${orders.length} order(s) to ${where}?\n\n${lines}\n\n`
-      + `Today in ${mode}: ${fmt(td.contracts || 0)} of ${fmt(cp.day_contracts)} contracts, $${fmt(td.premium_usd || 0)} of $${fmt(cp.day_premium_usd)} premium.`
-      + (total > left ? `\n${fmt(total)} option contracts in all, ${fmt(left)} left under today's cap: the bot stops at the cap, `
-        + "the rest waits for tomorrow's (UTC) or is left at the deadline." : ""));
+    const ok = confirm(`Send ${orders.length} order(s) to ${where}?\n\n${lines}\n\n${capLines}`);
     if (ok) orders.forEach((o) => { o.confirmed = true; });
     return ok;
   }
@@ -804,7 +811,7 @@
   $("xb-refresh")?.addEventListener("click", load);
   $("xb-halts")?.addEventListener("click", async (ev) => {
     const b = ev.target.closest(".xb-clear-halt");
-    if (!b || !confirm(`Clear the ${b.dataset.mode} halt? Do it only once the Deribit account matches the fills on this page.`)) return;
+    if (!b || !confirm(`Clear the ${b.dataset.mode} halt? Do it only once the ${b.dataset.mode.startsWith("okx_") ? "OKX demo" : "Deribit"} account matches the fills on this page.`)) return;
     try { await api("POST", `/api/execution-bot/halt/${b.dataset.mode}/clear`); await load(); } catch (e) { status(e.message, true); }
   });
   $("xb-rest-rfq")?.addEventListener("click", restToRfq);

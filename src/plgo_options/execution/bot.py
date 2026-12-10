@@ -6,8 +6,8 @@ Each scheduler call holds the lease and runs a pass every 5 seconds for 55 secon
        leftover_rfq, the remainder then goes out as a Block RFQ the bot accepts within the
        order's hard limit (leftovers.py, a step of every pass)
     2) the kill switch on: nothing sent, the pass recorded as halted
-    3) a fill on the same option in the last 2 minutes: it rests (cooldown), so the
-       book can refill and our taking does not chase it
+    3) a fill on the same option on the same venue in the last 2 minutes: it rests (cooldown),
+       so that book can refill and our taking does not chase it
     4) otherwise: the expiry's smile, every strike's top of book with its size from a
        WebSocket quote feed (market_data/deribit_quotes.py, one per scheduler call) and
        the forward, index and marks from one book summary call; the spline's fair value
@@ -29,8 +29,9 @@ but decides on and takes OKX's own book (okx_market.py), net of OKX's taker fee 
 account's own rate on testnet, OKX's regular one in paper), and is margin-checked on creation
 against the OKX account (rails.margin_check through okx.py). Its "testnet" mode is OKX demo
 trading (okx.py); OKX production is not enabled. The perp hedge stays on Deribit whatever its
-options' venue. Day caps, halts and the 2-minute rest after a fill are per mode and instrument
-name, shared by the two venues.
+options' venue. Each venue's account has its own halt and daily caps (rails.scope: "testnet",
+"live" for Deribit, "okx_testnet"), and the 2-minute rest after a fill is per venue and option:
+a halt on Deribit testnet does not stop OKX demo, nor an OKX fill rest the Deribit book.
 
 After a fill the bot keeps coming back, working orders or not, until its markouts are taken
 (markouts.py: the market 5 s to 1 h after each fill, recorded at the start of each pass).
@@ -242,12 +243,13 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
         conn = PaperConnector(top, fee_fn=fee_fn, clock=lambda: now, depth=levels)
         qty, cut = d.qty, ""
     else:  # a venue: the rails first (rails.py)
-        if halt := (await store.halts()).get(o.mode):
-            detail = f"{o.mode} halted by a failed position check: {halt['reason']}; clear it on the page"
+        acct = rails.scope(o.mode, o.venue)   # the account: its own halt and daily caps
+        if halt := (await store.halts()).get(acct):
+            detail = f"{acct} halted by a failed position check: {halt['reason']}; clear it on the page"
             await _tick(o, now, "halted", record, detail=detail, **ctx)
             return {"id": o.id, "action": "halted", "detail": detail}
         qty, cut = rails.take_size(o.mode, d.qty)
-        qty, why = await rails.room(o.mode, qty, d.limit_price * S, now)
+        qty, why = await rails.room(o.mode, qty, d.limit_price * S, now, o.venue)
         if qty < QTY_STEP:
             await _tick(o, now, "day_cap", record, detail=why + ": nothing sent", **ctx)
             return {"id": o.id, "action": "day_cap", "detail": why}
@@ -279,8 +281,8 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
     if not st.fills:  # an IOC that met nothing at our limit on that venue's book: no rest, the next pass decides again
         detail = f"IOC {o.side} {qty:g} at {d.limit_price} on {VENUE_NAMES.get(o.venue, o.venue)} {o.mode}: nothing there at that price"
         if o.mode != "paper" and (bad := await rails.reconcile(conn, o.instrument, before, 0.0)):  # a fill we were not told of
-            await store.set_halt(o.mode, bad, now)
-            await store.add_tick(o.id, now, "mismatch", detail=f"{bad}: {o.mode} halted")
+            await store.set_halt(acct, bad, now)
+            await store.add_tick(o.id, now, "mismatch", detail=f"{bad}: {acct} halted")
             return {"id": o.id, "action": "mismatch", "detail": bad}
         await _tick(o, now, "no_fill", record, detail=detail, **ctx)
         return {"id": o.id, "action": "no_fill", "detail": detail}
@@ -307,8 +309,8 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
     await _tick(o, now, "take", record, qty=st.filled_qty, detail=d.detail if qty == d.qty else f"{d.detail}; cut to {qty:g} by the {cut}", **ctx)
     if o.mode != "paper":  # the account must show what we just recorded, or nothing more is sent in this mode
         if bad := await rails.reconcile(conn, o.instrument, before, st.filled_qty if o.side == "buy" else -st.filled_qty):
-            await store.set_halt(o.mode, bad, now)
-            await store.add_tick(o.id, now + 0.001, "mismatch", detail=f"{bad}: {o.mode} halted")
+            await store.set_halt(acct, bad, now)
+            await store.add_tick(o.id, now + 0.001, "mismatch", detail=f"{bad}: {acct} halted")
     if o.remaining - st.filled_qty < QTY_STEP:
         await store.set_status(o.id, "filled")
     return {"id": o.id, "action": "take", "qty": st.filled_qty, "cost": d.est_cost}
@@ -397,7 +399,7 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
     rested = await store.last_fill_ts([o.instrument for o in live])
     active = []
     for o in live:
-        t = rested.get(o.instrument)
+        t = rested.get((o.venue, o.instrument))
         if t is not None and now - t < COOLDOWN:
             detail = f"resting after the fill at {_hms(t)} UTC, until {_hms(t + COOLDOWN)}"
             await _tick(o, now, "cooldown", record, detail=detail)
@@ -432,7 +434,7 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
         except Exception as ex:  # the expiry cannot be priced: say so on each order, go on
             priced = {o.id: f"{e}: {type(ex).__name__}: {ex}" for o in orders}
         for o in orders:
-            if now - rested.get(o.instrument, -COOLDOWN) < COOLDOWN:  # another order took it this pass
+            if now - rested.get((o.venue, o.instrument), -COOLDOWN) < COOLDOWN:  # another order took it this pass
                 await _tick(o, now, "cooldown", record, detail="resting after a fill on the same option")
                 out["orders"].append({"id": o.id, "action": "cooldown"})
                 continue
@@ -442,7 +444,7 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
                 await store.add_tick(o.id, now, "error", detail=f"{type(ex).__name__}: {ex}")
                 r = {"id": o.id, "action": "error", "detail": str(ex)}
             if r["action"] == "take" and r["qty"] > 0:
-                rested[o.instrument] = now
+                rested[(o.venue, o.instrument)] = now
             out["orders"].append(r)
 
 

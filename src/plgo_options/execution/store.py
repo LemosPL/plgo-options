@@ -370,17 +370,18 @@ async def markout_rows(since: float, mode: str | None = None) -> list[dict[str, 
     return [dict(r) for r in await cur.fetchall()]
 
 
-async def last_fill_ts(instruments: list[str]) -> dict[str, float]:
-    """{instrument: time of its last screen fill, any bot order}, for the instruments that have one. A Block
-    RFQ fill took nothing from the screen book, so it starts no rest."""
+async def last_fill_ts(instruments: list[str]) -> dict[tuple[str, str], float]:
+    """{(venue, instrument): time of its last screen fill on that venue's book, any bot order}, for those that
+    have one. A Block RFQ fill took nothing from the screen book, so it starts no rest; nor does a fill on the
+    other venue's book."""
     if not instruments:
         return {}
     db = await get_db()
     cur = await db.execute(
-        "SELECT o.instrument, MAX(f.ts) AS ts FROM exec_fills f JOIN exec_orders o ON o.id = f.order_id"
-        f" WHERE o.via = 'bot' AND o.instrument IN ({','.join('?' * len(set(instruments)))}) GROUP BY o.instrument",
-        tuple(set(instruments)))
-    return {r["instrument"]: r["ts"] for r in await cur.fetchall()}
+        "SELECT o.venue, o.instrument, MAX(f.ts) AS ts FROM exec_fills f JOIN exec_orders o ON o.id = f.order_id"
+        f" WHERE o.via = 'bot' AND o.instrument IN ({','.join('?' * len(set(instruments)))})"
+        " GROUP BY o.venue, o.instrument", tuple(set(instruments)))
+    return {(r["venue"], r["instrument"]): r["ts"] for r in await cur.fetchall()}
 
 
 async def recent_costs(order_ids: list[int], since: float) -> dict[int, list[float]]:
@@ -433,18 +434,20 @@ async def last_run(name: str) -> dict[str, Any]:
     return json.loads(r["last_json"]) if r and r["last_json"] else {}
 
 
-async def day_totals(mode: str, since: float) -> tuple[float, float]:
-    """(contracts, premium USD) of options filled in ``mode`` since ``since``: every fill, bot and Block RFQ;
-    the perp hedge's are not option contracts or premium."""
+async def day_totals(mode: str, since: float, venue: str = "deribit") -> tuple[float, float]:
+    """(contracts, premium USD) of options filled in ``mode`` on ``venue`` since ``since``: every fill, bot and
+    Block RFQ; the perp hedge's are not option contracts or premium."""
     db = await get_db()
     cur = await db.execute("SELECT COALESCE(SUM(f.qty), 0) AS q, COALESCE(SUM(f.qty * f.price_usd), 0) AS p"
                            " FROM exec_fills f JOIN exec_orders o ON o.id = f.order_id"
-                           f" WHERE f.mode = ? AND f.ts >= ? AND o.instrument NOT LIKE '{PERP_LIKE}'", (mode, since))
+                           f" WHERE f.mode = ? AND o.venue = ? AND f.ts >= ? AND o.instrument NOT LIKE '{PERP_LIKE}'",
+                           (mode, venue, since))
     r = await cur.fetchone()
     return float(r["q"]), float(r["p"])
 
 
-# A mode halted by a failed position check (rails.py): kept in exec_lock as "halt:<mode>", until cleared.
+# An account halted by a failed position check (rails.py): kept in exec_lock as "halt:<scope>" (rails.scope:
+# "testnet", "live" for Deribit, "okx_testnet"), until cleared.
 async def set_halt(mode: str, reason: str, now: float | None = None) -> None:
     db = await get_db()
     await db.execute("INSERT OR REPLACE INTO exec_lock (name, until, last_json) VALUES (?, 0, ?)",

@@ -127,9 +127,10 @@ async def status():
         counts[o["status"]] = counts.get(o["status"], 0) + 1
     now = time.time()
     day = {}
-    for m in rails.VENUE_MODES:
-        q, p = await store.day_totals(m, rails.day_start(now))
-        day[m] = {"contracts": q, "premium_usd": p}
+    for s in rails.SCOPES:   # each venue account's own day: "testnet", "live" (Deribit), "okx_testnet"
+        mode, venue = rails.split_scope(s)
+        q, p = await store.day_totals(mode, rails.day_start(now), venue)
+        day[s] = {"contracts": q, "premium_usd": p}
     live_off = rails.live_blocker()
     return {"kill_switch": await kill_switch_on(), "last_tick": await store.last_run(bot.LOCK),
             "counts": counts, "modes": {"paper": True, "testnet": testnet_configured(), "live": live_off is None,
@@ -326,8 +327,8 @@ async def preview(req: PreviewReq):
 
 
 @router.post("/halt/{mode}/clear")
-async def clear_halt(mode: Literal["testnet", "live"]):
-    """After someone has checked the account against the page: the mode sends orders again."""
+async def clear_halt(mode: Literal["testnet", "live", "okx_testnet"]):
+    """After someone has checked the account against the page: that account (rails.scope) sends orders again."""
     await store.clear_halt(mode)
     return {"halts": await store.halts()}
 

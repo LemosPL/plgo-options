@@ -36,6 +36,20 @@ from .deribit import ConnectorError, DeribitError, deribit_keys, get_connector, 
 from .threshold import QTY_STEP
 
 VENUE_MODES = ("testnet", "live")
+# Each exchange account has its own halts and daily caps, keyed by its scope: Deribit's by the mode alone
+# ("testnet", "live", as before OKX), OKX's as "okx_<mode>" (only "okx_testnet": OKX demo trading).
+SCOPES = VENUE_MODES + ("okx_testnet",)
+
+
+def scope(mode: str, venue: str = "deribit") -> str:
+    """The account a mode's orders on a venue trade in: what its halt and daily caps are kept under."""
+    return mode if venue == "deribit" else f"{venue}_{mode}"
+
+
+def split_scope(s: str) -> tuple[str, str]:
+    """(mode, venue) of a scope."""
+    venue, sep, mode = s.partition("_")
+    return (mode, venue) if sep else (s, "deribit")
 
 
 def _num(name: str, default: float) -> float:
@@ -102,10 +116,12 @@ def day_start(now: float) -> float:
     return dt.datetime(d.year, d.month, d.day, tzinfo=dt.timezone.utc).timestamp()
 
 
-async def room(mode: str, qty: float, price_usd: float, now: float) -> tuple[float, str]:
-    """How much of a take (qty at price_usd a contract) the day's caps leave, and why if cut."""
+async def room(mode: str, qty: float, price_usd: float, now: float, venue: str = "deribit") -> tuple[float, str]:
+    """How much of a take (qty at price_usd a contract) the day's caps leave, and why if cut. Each venue's
+    account has the caps to itself: OKX's fills do not count against Deribit's, nor the reverse."""
     c = caps()
-    used_q, used_p = await store.day_totals(mode, day_start(now))
+    used_q, used_p = await store.day_totals(mode, day_start(now), venue)
+    mode = scope(mode, venue)
     left_q = c["day_contracts"] - used_q
     left_p = c["day_premium_usd"] - used_p
     allowed = min(qty, left_q, left_p / price_usd if price_usd > 0 else qty)

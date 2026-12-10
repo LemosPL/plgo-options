@@ -139,7 +139,7 @@ def test_bot_sends_okx_testnet_orders_to_okx_demo_and_refuses_okx_live(tmp_path,
     run(body)
 
 
-async def _room(mode, qty, price_usd, now):
+async def _room(mode, qty, price_usd, now, venue="deribit"):
     return qty, ""
 
 
@@ -251,3 +251,46 @@ def test_connector_for_never_sends_okx_live():
     o = ThresholdOrder(1, NAME, "buy", 1, 0, NOW, NOW + H, 0.5, 0.7, 0.9, 1, mode="live", venue="okx")
     with pytest.raises(ConnectorError, match="OKX production"):
         bot.connector_for(o)
+
+
+def test_each_venue_has_its_own_halt_rest_and_day_caps(tmp_path, monkeypatch):
+    """A Deribit testnet halt leaves OKX demo trading; an OKX fill rests OKX's book, not Deribit's; each
+    account's day counts its own fills."""
+    from plgo_options.execution import rails
+    run = _db(tmp_path, "okx_scopes.db")
+    okx, drb = _FakeVenue(), _FakeVenue()
+    okx.fill, drb.fill = 12.0, 10.0
+
+    async def taker_rate():
+        return 0.0003
+    okx.taker_rate = taker_rate
+    monkeypatch.setattr(bot, "okx_demo_connector", lambda: okx)
+    monkeypatch.setitem(bot.CONNECTORS, "testnet", lambda: drb)
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(-3.0)}                           # cheap on Deribit too: both take
+
+    async def okx_books(names):
+        return {NAME: _okx_book(-3.0)}
+
+    async def body():
+        o = await store.create_order(NAME, "buy", 50, NOW + 12 * H, 0.5, 0.7, 0.9, 25, mode="testnet",
+                                     now=NOW, venue="okx")
+        d = await store.create_order(NAME, "buy", 50, NOW + 12 * H, 0.5, 0.7, 0.9, 25, mode="testnet", now=NOW)
+        await store.set_halt("testnet", "Deribit position off", NOW)
+        out = await bot.run_tick(NOW + 60, books, _off, okx_books_fn=okx_books)
+        acts = {r["id"]: r["action"] for r in out["orders"]}
+        assert acts == {o: "take", d: "halted"} and len(okx.sent) == 1 and not drb.sent
+        await store.clear_halt("testnet")
+        out = await bot.run_tick(NOW + 90, books, _off, okx_books_fn=okx_books)
+        acts = {r["id"]: r["action"] for r in out["orders"]}
+        assert acts == {o: "cooldown", d: "take"}                # OKX's fill rests OKX's book only
+        assert await store.day_totals("testnet", 0, "okx") == (12, pytest.approx(12 * _okx_book(-3.0)["best_ask_price"] * S, rel=0.05))
+        assert (await store.day_totals("testnet", 0))[0] == 10   # Deribit's day: its own fill alone
+        assert rails.scope("testnet", "okx") == "okx_testnet" and rails.split_scope("okx_testnet") == ("testnet", "okx")
+        await store.set_halt("okx_testnet", "OKX position off", NOW)
+        monkeypatch.setattr(routes.time, "time", lambda: NOW + 100)   # "today" is the fills' day
+        st = await routes.status()
+        assert set(st["halts"]) == {"okx_testnet"} and st["today"]["okx_testnet"]["contracts"] == 12
+        assert (await routes.clear_halt("okx_testnet"))["halts"] == {}
+    run(body)
