@@ -305,8 +305,10 @@
   }
 
   // An expiry whose spline is off its quotes (thin books): its prices are not to be trusted
-  const warnBox = (ws) => (ws || []).map((w) => `<div style="border:1px solid var(--red);border-left-width:4px;border-radius:6px;
-      padding:.45rem .65rem;margin-bottom:.6rem;font-size:.78rem"><b style="color:var(--red)">${esc(w.title || "Spline off its quotes")}</b> — ${esc(w.message)}</div>`).join("");
+  // a warning in red; a note (level "info") in the page's muted border, nothing to fix
+  const warnBox = (ws) => (ws || []).map((w) => { const c = w.level === "info" ? "var(--border)" : "var(--red)";
+    return `<div style="border:1px solid ${c};border-left-width:4px;border-radius:6px;
+      padding:.45rem .65rem;margin-bottom:.6rem;font-size:.78rem"><b style="color:${w.level === "info" ? "inherit" : "var(--red)"}">${esc(w.title || "Spline off its quotes")}</b> — ${esc(w.message)}</div>`; }).join("");
 
   // OKX orders carry a tag; Deribit is the default and goes untagged
   function venueTag(o) {   // a declaration, hoisted: the orders table may render before this line runs

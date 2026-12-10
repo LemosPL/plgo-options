@@ -187,7 +187,11 @@ async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5,
 
 def delta_warning(options: list[dict], hedges: list[dict]) -> dict | None:
     """A warning when the options' delta (each leg's forward delta on the spline, contracts = ETH) net of
-    the perp legs is over DELTA_WARN_USD, or None. Legs with no delta (no book) are left out and named."""
+    the perp legs is over DELTA_WARN_USD, or None. Legs with no delta (no book) are left out and named.
+
+    With a perp leg, the gap is a note, not a warning: the optimizer sizes its perp (its delta rehedge, or
+    an F leg of its own) against the whole book, positions already held included, which the review does
+    not see; it hedges more than the batch's options whenever the book held delta already."""
     sign = lambda x: 1.0 if x["side"] == "buy" else -1.0  # noqa: E731
     priced = [x for x in options if x.get("delta") is not None]
     if not priced:
@@ -198,13 +202,21 @@ def delta_warning(options: list[dict], hedges: list[dict]) -> dict | None:
     if abs(net) * F <= DELTA_WARN_USD:
         return None
     missing = [x["instrument"] for x in options if x.get("delta") is None]
+    unpriced = f" Not counted (no book): {', '.join(missing)}." if missing else ""
+    out = {"delta_eth": round(net, 1), "delta_usd": round(net * F), "limit_usd": DELTA_WARN_USD}
+    if hedges:
+        return out | {"title": "Perp hedges the book too", "level": "info",
+                      "message": f"the option legs add {opt:+,.0f} ETH of delta and the perp leg {hedge:+,.0f}: "
+                                 f"the optimizer sized the perp against the whole book, so the other {net:+,.0f} ETH "
+                                 f"(${abs(net) * F:,.0f}) offsets delta already held. Nothing to do if that is "
+                                 f"what you ran; a perp leg the optimizer did not size is worth a second look."
+                                 + unpriced}
     side = "sell" if net > 0 else "buy"
-    return {"title": "Delta left unhedged",
-            "delta_eth": round(net, 1), "delta_usd": round(net * F), "limit_usd": DELTA_WARN_USD,
-            "message": f"the option legs add {opt:+,.0f} ETH of delta and the perp legs {hedge:+,.0f}: {net:+,.0f} ETH "
-                       f"(${abs(net) * F:,.0f}) is left unhedged, over the ${DELTA_WARN_USD:,.0f} band. Re-run the "
-                       f"optimizer with Delta rehedge ticked, or hedge by hand: {side} ~{abs(net):,.0f} ETH of perp."
-                       + (f" Not counted (no book): {', '.join(missing)}." if missing else "")}
+    return out | {"title": "Delta left unhedged",
+                  "message": f"the option legs add {opt:+,.0f} ETH of delta and no perp leg hedges it: {net:+,.0f} ETH "
+                             f"(${abs(net) * F:,.0f}) is left unhedged, over the ${DELTA_WARN_USD:,.0f} band. Re-run "
+                             f"the optimizer with Delta rehedge ticked, or hedge by hand: {side} ~{abs(net):,.0f} ETH "
+                             f"of perp." + unpriced}
 
 
 async def _perp_now(leg: dict, perp_fn, with_options: bool) -> dict:

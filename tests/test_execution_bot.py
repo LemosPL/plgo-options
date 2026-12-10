@@ -321,6 +321,10 @@ def test_the_review_warns_when_the_batch_leaves_delta_unhedged():
     assert w["delta_eth"] == pytest.approx(420.0) and "sell ~420 ETH" in w["message"]
     perp = dict(instrument="ETH-PERPETUAL", side="sell", qty=400)
     assert delta_warning([put, call], [perp]) is None           # 20 ETH left: inside the $150k band
+    rehedge = dict(perp, qty=651)                               # the optimizer's rehedge of the whole book
+    n = delta_warning([put, call], [rehedge])                   # +420 - 651: -231 ETH of delta already held
+    assert n["level"] == "info" and n["title"] == "Perp hedges the book too" and n["delta_eth"] == pytest.approx(-231)
+    assert "already held" in n["message"]
     w = delta_warning([put, call, dict(call, instrument="ETH-25DEC26-1900-C", delta=None)], [])
     assert "ETH-25DEC26-1900-C" in w["message"]                 # a leg it could not price is named
     assert delta_warning([dict(put, delta=None)], []) is None
