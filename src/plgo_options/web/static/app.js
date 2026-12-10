@@ -735,8 +735,12 @@ function renderLegs() {
     if (leg.off) tr.className = "leg-off";
     tr.innerHTML = `
       <td style="text-align:center"><input type="checkbox" class="leg-on" data-i="${i}" ${leg.off ? "" : "checked"} title="Include this leg in the pricing (untick to leave it out without deleting it)"></td>
-      <td>
-        <select data-i="${i}" data-field="expiry" style="font-size:.72rem">${expOpts}</select>
+      <td>${leg.type === "PERP"
+        ? `<div class="perp-tpsl">
+             <input type="number" data-i="${i}" data-field="tp" value="${leg.tp || ""}" step="any" placeholder="TP" title="Take profit: the price the perp/forward is closed at in profit (above entry for a buy, below for a sell). Blank = none. The curves stop gaining past it.">
+             <input type="number" data-i="${i}" data-field="sl" value="${leg.sl || ""}" step="any" placeholder="SL" title="Stop loss: the price the perp/forward is closed at in loss (below entry for a buy, above for a sell). Blank = none. The curves stop losing past it.">
+           </div>`
+        : `<select data-i="${i}" data-field="expiry" style="font-size:.72rem">${expOpts}</select>`}
       </td>
       <td class="side-type-cell">
         <select data-i="${i}" data-field="side" style="width:48%">
@@ -746,7 +750,7 @@ function renderLegs() {
         <select data-i="${i}" data-field="type" style="width:48%">
           <option value="C" ${leg.type === "C" ? "selected" : ""}>Call</option>
           <option value="P" ${leg.type === "P" ? "selected" : ""}>Put</option>
-          <option value="PERP" ${leg.type === "PERP" ? "selected" : ""}>Perp</option>
+          <option value="PERP" ${leg.type === "PERP" ? "selected" : ""} title="Perp or forward: linear, entry price in the Strike box, TP/SL in the Expiry box">Perp / Fwd</option>
         </select>
       </td>
       <td><input type="number" data-i="${i}" data-field="strike" value="${leg.strike}" step="10" ${leg.type === "PERP" ? 'title="Entry price"' : ""}></td>
@@ -768,6 +772,13 @@ function renderLegs() {
     el.addEventListener("change", () => {
       const idx = parseInt(el.dataset.i);
       legs[idx][el.dataset.field] = el.value;
+      // Perp rows swap the expiry picker for TP/SL boxes; re-render on a type switch.
+      if (el.dataset.field === "type") renderLegs();
+      // A TP/SL edit re-prices the curves already on screen.
+      if (el.dataset.field === "tp" || el.dataset.field === "sl") {
+        const shown = document.getElementById("repl-results-section");
+        if (shown && shown.style.display !== "none" && pricingActiveLegs().length) replicateStrategy();
+      }
     });
   });
   $legsBody.querySelectorAll(".leg-on").forEach(cb => {
@@ -944,6 +955,26 @@ async function pricingEnsureSpot() {
   return false;
 }
 
+// Take-profit / stop-loss on a perp (or forward) leg. Returns the band the
+// position lives in: below `lo` or above `hi` it has been closed, so its P&L is
+// frozen at the level it was closed at. Buy: SL below entry, TP above.
+// Sell: TP below entry, SL above. A blank level = no limit on that side.
+// The curves are plotted against spot, so a stop counts as hit whenever spot
+// is past it (a path that touches the stop and comes back is not modelled).
+function pricingPerpStops(l) {
+  const K = parseFloat(l.strike);
+  const tp = parseFloat(l.tp), sl = parseFloat(l.sl);
+  const hasTp = Number.isFinite(tp) && tp > 0, hasSl = Number.isFinite(sl) && sl > 0;
+  const buy = l.side === "buy";
+  if (hasTp && (buy ? tp <= K : tp >= K))
+    return { err: `Perp ${l.side} at ${K}: the take profit (${tp}) must be ${buy ? "above" : "below"} the entry.` };
+  if (hasSl && (buy ? sl >= K : sl <= K))
+    return { err: `Perp ${l.side} at ${K}: the stop loss (${sl}) must be ${buy ? "below" : "above"} the entry.` };
+  const below = buy ? (hasSl ? sl : null) : (hasTp ? tp : null);
+  const above = buy ? (hasTp ? tp : null) : (hasSl ? sl : null);
+  return { tp: hasTp ? tp : null, sl: hasSl ? sl : null, lo: below ?? -Infinity, hi: above ?? Infinity };
+}
+
 async function replicateStrategy() {
   const legs = pricingActiveLegs();
   if (legs.length && !(await pricingEnsureSpot())) return;
@@ -964,6 +995,10 @@ function replicateStrategySync() {
     const s = parseFloat(l.strike);
     if (isNaN(s) || s <= 0) { alert("Each leg must have a valid strike price."); return; }
     if (!l.expiry && String(l.type || "").toUpperCase() !== "PERP") { alert("Each leg must have an expiry selected."); return; }
+    if (String(l.type || "").toUpperCase() === "PERP") {
+      const st = pricingPerpStops(l);
+      if (st.err) { alert(st.err); return; }
+    }
   }
   if (!volSurface) { alert("Vol surface not loaded yet — wait for page init."); return; }
 
@@ -1017,15 +1052,20 @@ function replicateStrategySync() {
     const dir = l.side === "buy" ? 1 : -1;
     if (isPerp(l)) {
       // Linear: worth qty x (spot - entry) at every horizon, delta 1 a unit,
-      // no premium and no vol (it was priced as a put before).
+      // no premium and no vol (it was priced as a put before). A TP/SL closes
+      // it at that level: past it the P&L is frozen (spot clipped to the band).
+      const st = pricingPerpStops(l);
       for (let i = 0; i < nPts; i++) {
-        const v = dir * qty * (spots[i] - K);
+        const v = dir * qty * (Math.min(Math.max(spots[i], st.lo), st.hi) - K);
         pnlAllExpired[i] += v; pnlNow[i] += v; pnlFirstExpiry[i] += v;
       }
+      // Already past a stop at today's spot = closed, no delta left.
+      const live = spot > st.lo && spot < st.hi;
       legDetails.push({
         expiry: "perp", dte: null, strike: K, type: "PERP", side: l.side, quantity: qty,
         iv_pct: null, iv_display: null, sigma: 0, bs_premium_usd: 0, bs_premium_eth: 0,
-        delta_per: 1, position_delta: dir * qty, _synthetic: false, cp_mode: null, cp_name: null, is_perp: true,
+        delta_per: live ? 1 : 0, position_delta: live ? dir * qty : 0, _synthetic: false, cp_mode: null, cp_name: null, is_perp: true,
+        tp: st.tp, sl: st.sl,
       });
       continue;
     }
@@ -1188,7 +1228,17 @@ function replicateStrategySync() {
     const typeColor = d.is_perp ? "var(--accent)" : d.type === "C" ? "var(--green)" : "var(--red)";
     let srcLabel;
     if (d.is_perp) {
-      srcLabel = `<span style="color:var(--muted)" title="Linear: qty x (spot - entry); no premium, no vol">Linear</span>`;
+      const stops = [d.tp != null ? `TP ${fmtStrike(d.tp)}` : "", d.sl != null ? `SL ${fmtStrike(d.sl)}` : ""].filter(Boolean);
+      if (stops.length) {
+        // P&L locked in at each stop (signed, from our side).
+        const dirD = d.side === "buy" ? 1 : -1;
+        const at = lvl => dirD * d.quantity * (lvl - d.strike);
+        const tip = [d.tp != null ? `TP ${fmtStrike(d.tp)}: ${at(d.tp) >= 0 ? "+" : "-"}${fmtUsd(at(d.tp))}` : "",
+                     d.sl != null ? `SL ${fmtStrike(d.sl)}: ${at(d.sl) >= 0 ? "+" : "-"}${fmtUsd(at(d.sl))}` : ""].filter(Boolean).join("&#10;");
+        srcLabel = `<span style="color:var(--muted)" title="Linear, closed at its take profit / stop loss: P&amp;L frozen past them&#10;${tip}">Linear · ${stops.join(" / ")}</span>`;
+      } else {
+        srcLabel = `<span style="color:var(--muted)" title="Linear: qty x (spot - entry); no premium, no vol">Linear</span>`;
+      }
     } else if (d.cp_mode) {
       const cpName = d.cp_name || cptyMethod.name;
       const CP_MODE_LABEL = {
@@ -1261,6 +1311,15 @@ function replicateStrategySync() {
   for (const k of uniqueStrikes) {
     traces.push({ x: [k, k], y: [yMin, yMax], type: "scatter", mode: "lines",
       name: `K=${fmtStrike(k)}`, showlegend: false, line: { color: "#8b949e", width: 1, dash: "dot" } });
+  }
+
+  // Perp take-profit / stop-loss levels.
+  for (const d of legDetails) {
+    if (!d.is_perp) continue;
+    if (d.tp != null) traces.push({ x: [d.tp, d.tp], y: [yMin, yMax], type: "scatter", mode: "lines",
+      name: `TP ${fmtStrike(d.tp)}`, line: { color: "#3fb950", width: 1, dash: "dot" } });
+    if (d.sl != null) traces.push({ x: [d.sl, d.sl], y: [yMin, yMax], type: "scatter", mode: "lines",
+      name: `SL ${fmtStrike(d.sl)}`, line: { color: "#f85149", width: 1, dash: "dot" } });
   }
 
   traces.push({ x: [spot, spot], y: [yMin, yMax], type: "scatter", mode: "lines",

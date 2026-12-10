@@ -1999,3 +1999,5 @@ tr.tm-row-fwd-leg td.fwd-leg-band, tr.pf-row-fwd-leg td.fwd-leg-band { box-shado
 /* Pricing: a leg left out of the pricing (include box unticked) */
 #legs-body tr.leg-off td { opacity:.45; }
 #legs-body tr.leg-off td:first-child { opacity:1; }
+#legs-body .perp-tpsl { display:flex; gap:2px; }
+#legs-body .perp-tpsl input { width:50%; min-width:0; padding:.35rem .2rem; font-size:.72rem; }
