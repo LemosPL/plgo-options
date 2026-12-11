@@ -3,7 +3,7 @@
 ``deribit_legs`` keeps the solution's option trades booked with Deribit, names
 each as a Deribit instrument (ETH-25DEC26-2500-C), nets trades on the same
 instrument (an unwind and a new leg can cancel out) and rounds to whole
-contracts. Everything dropped comes back with the reason, so the page can show
+contracts (1 ETH on Deribit, 0.1 ETH on OKX). Everything dropped comes back with the reason, so the page can show
 what will not be executed and why.
 
 ``exchange_legs`` does the same for every exchange the bot trades: Deribit and OKX, each leg
@@ -36,7 +36,7 @@ from plgo_options.pricing.smile_fit import fit_error, otm_quotes, parse_exp, spl
 
 from . import okx_market, perp
 from .models import BookDepth
-from .threshold import MAX_FIT_ERROR, ThresholdOrder, decide
+from .threshold import MAX_FIT_ERROR, ThresholdOrder, decide, venue_step
 
 API = "https://www.deribit.com/api/v2/public"
 CODE = re.compile(r"\d{1,2}[A-Z]{3}\d{2}")
@@ -71,8 +71,9 @@ def deribit_legs(trades: list[dict], asset: str = "ETH") -> tuple[list[dict], li
 
 def exchange_legs(trades: list[dict], asset: str = "ETH",
                   venues: tuple[str, ...] = tuple(VENUES)) -> tuple[list[dict], list[dict]]:
-    """deribit_legs for each of ``venues``: every option leg also has ``venue``. Whole contracts (ETH)
-    on OKX too, whose 0.1 ETH contracts would allow less. A perp trade with any of them is hedged on Deribit."""
+    """deribit_legs for each of ``venues``: every option leg also has ``venue``, and is rounded to the
+    nearest whole contract of its venue (threshold.venue_step: 1 ETH on Deribit, 0.1 ETH on OKX). A perp
+    trade with any of them is hedged on Deribit."""
     allowed = " or ".join(VENUES[v] for v in venues)
     net: dict[tuple[str, str], dict] = {}
     skipped = []
@@ -113,9 +114,12 @@ def exchange_legs(trades: list[dict], asset: str = "ETH",
         leg["sources"].append(label)
     legs = []
     for leg in net.values():
-        q = math.floor(abs(leg["signed"]) + 0.5)
-        if q < 1:
-            why = "nets to zero" if abs(leg["signed"]) < 1e-9 else f"nets to {abs(leg['signed']):.2f}, under 1 contract"
+        step = venue_step(leg["venue"])
+        q = round(math.floor(abs(leg["signed"]) / step + 0.5) * step, 6)
+        q = int(q) if q == int(q) else q   # whole ETH stays an int (the Block RFQ's ratios take ints)
+        if q < step:
+            why = "nets to zero" if abs(leg["signed"]) < 1e-9 else \
+                f"nets to {abs(leg['signed']):.2f}, under 1 contract ({step:g} ETH on {VENUES[leg['venue']]})"
             skipped.append({"trade": " + ".join(leg["sources"]), "reason": why})
             continue
         legs.append({"instrument": leg["instrument"], "venue": leg["venue"],

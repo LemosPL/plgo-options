@@ -9,6 +9,8 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const fmt = (v, dp = 0) => (v == null || !isFinite(v)) ? "—"
     : Number(v).toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp });
+  const fq = (v) => (v == null || !isFinite(v)) ? "—"   // option contracts: whole on Deribit, 0.1 ETH on OKX
+    : Number(v).toLocaleString("en-US", { maximumFractionDigits: 1 });
   const usd = (v, dp = 2) => (v == null || !isFinite(v)) ? "—" : (v < 0 ? "-$" : "$") + fmt(Math.abs(v), dp);
   const when = (ts) => ts ? new Date(ts * 1000).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "—";
   const whenS = (ts) => ts ? new Date(ts * 1000).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
@@ -118,7 +120,7 @@
       return `<tr data-id="${o.id}" style="cursor:pointer${o.id === selected ? ";background:var(--hover-bg)" : ""}">
         <td>${o.id}</td><td style="text-align:left">${esc(o.instrument)}${venueTag(o)}</td>
         <td style="text-align:left">${o.side === "buy" ? "Buy" : "Sell"}</td>
-        <td>${o.instrument.endsWith("-PERPETUAL") ? `${fmt(o.filled, 2)} / ${fmt(o.qty, 2)} ETH` : `${fmt(o.filled)} / ${fmt(o.qty)}`}
+        <td>${o.instrument.endsWith("-PERPETUAL") ? `${fmt(o.filled, 2)} / ${fmt(o.qty, 2)} ETH` : `${fq(o.filled)} / ${fq(o.qty)}`}
           <div style="height:4px;background:var(--border);border-radius:2px;margin-top:3px">
           <div style="height:4px;width:${pct}%;background:var(--accent);border-radius:2px"></div></div></td>
         <td>${usd(avg)}</td><td title="best cost at the touch vs the threshold, last tick">${now}</td>
@@ -151,11 +153,11 @@
     const sumOf = (legs) => (k) => legs.some((g) => g[k] != null) ? legs.reduce((a, g) => a + (g[k] || 0), 0) : null;
     const allIn = (m, f) => m != null && f != null ? m + f : null;
     const partial = (g, name) => g[name + "_qty"] != null && g[name + "_qty"] < g.filled
-      ? ` <span style="color:var(--muted)" title="covers ${fmt(g[name + "_qty"])} of ${fmt(g.filled)} contracts">*</span>` : "";
+      ? ` <span style="color:var(--muted)" title="covers ${fq(g[name + "_qty"])} of ${fq(g.filled)} contracts">*</span>` : "";
     const tag = (g) => (g.via === "rfq" ? ` <b style="color:var(--accent, #4f8cff)">RFQ</b>` : "") + (g.mode === "paper" ? "" : ` <b>${esc(g.mode)}</b>`);
     const row = (g) => `<tr data-id="${g.id}" style="cursor:pointer">
       <td>${g.id}</td><td style="text-align:left">${g.side === "buy" ? "Buy" : "Sell"} ${esc(g.instrument)}${tag(g)}</td>
-      <td>${fmt(g.filled)} / ${fmt(g.order_qty)}${g.status === "working" ? "" : ` <span style="color:var(--muted)">${esc(g.status)}</span>`}</td>
+      <td>${fq(g.filled)} / ${fq(g.order_qty)}${g.status === "working" ? "" : ` <span style="color:var(--muted)">${esc(g.status)}</span>`}</td>
       <td>${vp(g.mid_vp)}${partial(g, "mid")}</td><td>${vp(g.spline_vp)}</td><td>${vp(g.mark_vp)}${partial(g, "mark")}</td>
       <td>${vp(g.fee_vp)}</td><td>${vp(allIn(g.mark_vp, g.fee_vp))}</td>
       <td>${usd(g.spline_usd, 0)}</td><td>${usd(g.mark_usd, 0)}</td><td>${usd(g.fee_usd, 0)}</td></tr>`;
@@ -214,7 +216,7 @@
       return;
     }
     $("xb-mo").innerHTML = d.legs.map((g) => rows2(`#${g.id} ${g.side === "buy" ? "Buy" : "Sell"} ${esc(g.instrument)}`
-        + `${g.via === "rfq" ? " <b>RFQ</b>" : ""}${g.mode === "paper" ? "" : ` <b>${esc(g.mode)}</b>`} <span style="color:var(--muted)">· ${fmt(g.fills)} fill(s), ${fmt(g.qty)}</span>`, g.cells)).join("")
+        + `${g.via === "rfq" ? " <b>RFQ</b>" : ""}${g.mode === "paper" ? "" : ` <b>${esc(g.mode)}</b>`} <span style="color:var(--muted)">· ${fmt(g.fills)} fill(s), ${fq(g.qty)}</span>`, g.cells)).join("")
       + rows2("All", d.all, true);
   }
   ["xb-mo-mode", "xb-mo-days"].forEach((id) => $(id)?.addEventListener("change", () => markoutsLoad().catch((e) => status(e.message, true))));
@@ -225,7 +227,7 @@
     const d = await api("GET", `/api/execution-bot/orders/${selected}`);
     const o = d.order, t = d.ticks, f = d.fills;
     $("xb-detail").style.display = "";
-    $("xb-detail-title").textContent = `#${o.id} · ${o.side === "buy" ? "Buy" : "Sell"} ${fmt(o.qty, o.instrument.endsWith("-PERPETUAL") ? 2 : 0)} ${o.instrument}`;
+    $("xb-detail-title").textContent = `#${o.id} · ${o.side === "buy" ? "Buy" : "Sell"} ${o.instrument.endsWith("-PERPETUAL") ? fmt(o.qty, 2) : fq(o.qty)} ${o.instrument}`;
     const vegaAt = (ts) => { let v = null; for (const x of t) { if (x.ts <= ts && x.vega) v = x.vega; } return v; };
     const avg = o.filled ? o.cost_usd / o.filled : null;
     const vegaAvg = f.length ? f.reduce((s, x) => s + x.qty * (vegaAt(x.ts) || 0), 0) / o.filled : null;
@@ -250,7 +252,7 @@
         + card("Avg price", usd(px), "USD per ETH")
         + card("Keeps pace with", hedgeOf.length ? hedgeOf.map((i) => "#" + i).join(", ") : "—",
           hedgeOf.length ? "their share filled, contracts over contracts" : "sent alone: all at once")
-      : card("Filled", `${fmt(o.filled)} / ${fmt(o.qty)}`, `${f.length} fill(s)`)
+      : card("Filled", `${fq(o.filled)} / ${fq(o.qty)}`, `${f.length} fill(s)`)
       + card("Avg cost vs spline", usd(avg), vegaAvg ? `${fmt(avg / vegaAvg, 2)} vol pts, fee included` : "fee included")
       + card("Avg cost vs Deribit mark", usd(avgMark), avgMark == null ? "no fill with a mark yet"
           : `${vegaMark ? fmt(avgMark / vegaMark, 2) + " vol pts, " : ""}fee included${qm < o.filled ? ` · ${fmt(qm)} of ${fmt(o.filled)} filled` : ""}`)
@@ -269,7 +271,7 @@
       { x: f.map((r) => x(r.ts)), y: f.map((r) => r.cost_usd), name: "Fills", mode: "markers",
         marker: { color: "#3fb950", size: f.map((r) => 8 + 10 * Math.sqrt(r.qty / Math.max(...f.map((z) => z.qty)))),
           line: { color: cc.paper, width: 2 } },
-        text: f.map((r) => `${fmt(r.qty)} @ ${usd(r.price_usd)}`), hovertemplate: "%{text}<br>cost $%{y:.2f}<extra></extra>" },
+        text: f.map((r) => `${fq(r.qty)} @ ${usd(r.price_usd)}`), hovertemplate: "%{text}<br>cost $%{y:.2f}<extra></extra>" },
     ];
     Plotly.react("xb-chart", traces, {
       paper_bgcolor: cc.paper, plot_bgcolor: cc.plot, font: { color: cc.text, size: 11 },
@@ -280,13 +282,13 @@
     }, { responsive: true, displayModeBar: false });
 
     $("xb-fills").innerHTML = f.length ? f.slice().reverse().map((r) => `<tr><td style="text-align:left">${whenS(r.ts)}</td>
-      <td>${fmt(r.qty)}</td><td>${fmt(r.price_eth, 4)}</td><td>${usd(r.price_usd)}</td><td>${usd(r.fair_usd)}</td>
+      <td>${fq(r.qty)}</td><td>${fmt(r.price_eth, 4)}</td><td>${usd(r.price_usd)}</td><td>${usd(r.fair_usd)}</td>
       <td>${usd(r.mark_usd)}</td><td>${usd(r.fee_usd / r.qty)}</td><td>${usd(r.cost_usd)}</td><td>${usd(vsMark(r))}</td></tr>`).join("")
       : `<tr><td colspan="9" style="text-align:center;color:var(--muted)">No fills yet</td></tr>`;
     const last = t.slice(-12).reverse();
     $("xb-ticks").innerHTML = last.map((r) => `<tr><td style="text-align:left">${whenS(r.ts)}</td><td style="text-align:left">${esc(ACTION[r.action] || r.action)}</td>
       <td>${usd(r.best_cost)}</td><td>${usd(r.theta_usd)}</td><td>${usd(r.fair_usd)}</td>
-      <td>${r.iv != null ? fmt(r.iv * 100, 1) + "%" : "—"}</td><td>${fmt(r.qty)}</td>
+      <td>${r.iv != null ? fmt(r.iv * 100, 1) + "%" : "—"}</td><td>${fq(r.qty)}</td>
       <td style="text-align:left;color:var(--muted)">${esc(r.detail)}</td></tr>`).join("");
   }
 
@@ -370,10 +372,10 @@
         <td><input type="checkbox" class="xb-r-pick" data-i="${i}" ${l.note && l.note.startsWith("outside") ? "" : "checked"}></td>
         <td style="text-align:left" title="${esc(l.sources.join("\n"))}">${esc(l.instrument)}${venueTag(l)}</td>
         <td style="text-align:left">${l.side === "buy" ? "Buy" : "Sell"}</td>
-        <td><input type="number" class="xb-r-qty" data-i="${i}" value="${l.qty}" ${l.kind === "perp" ? 'min="0.01" step="0.01"' : 'min="1" step="1"'} style="width:6rem">${l.kind === "perp" ? ` <span style="color:var(--muted)">ETH${l.notional_usd ? ` · ${usd(l.notional_usd, 0)}` : ""}</span>` : ""}</td>
+        <td><input type="number" class="xb-r-qty" data-i="${i}" value="${l.qty}" ${l.kind === "perp" ? 'min="0.01" step="0.01"' : l.venue === "okx" ? 'min="0.1" step="0.1"' : 'min="1" step="1"'} style="width:6rem">${l.kind === "perp" ? ` <span style="color:var(--muted)">ETH${l.notional_usd ? ` · ${usd(l.notional_usd, 0)}` : ""}</span>` : ""}</td>
         <td>${usd(l.fair_usd)}</td><td>${l.iv != null ? fmt(l.iv, 1) + "%" : "—"}</td>
         <td>${usd(l.best_cost_usd)} <span style="color:var(--muted)">(${l.kind === "perp" ? fmt(l.best_cost_bps, 1) + " bps" : fmt(l.best_cost_vp, 2) + " vp"})</span></td>
-        <td>${l.now_qty ? fmt(l.now_qty, l.kind === "perp" ? 2 : 0) : "—"}</td>
+        <td>${l.now_qty ? (l.kind === "perp" ? fmt(l.now_qty, 2) : fq(l.now_qty)) : "—"}</td>
         <td style="text-align:left;color:var(--muted)">${esc(l.note || "")}</td></tr>`).join("")
       : `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:1rem">No trade in this solution can go to Deribit or OKX.</td></tr>`;
     $("xb-review-skipped").innerHTML = skipped.length

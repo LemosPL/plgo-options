@@ -294,3 +294,70 @@ def test_each_venue_has_its_own_halt_rest_and_day_caps(tmp_path, monkeypatch):
         assert set(st["halts"]) == {"okx_testnet"} and st["today"]["okx_testnet"]["contracts"] == 12
         assert (await routes.clear_halt("okx_testnet"))["halts"] == {}
     run(body)
+
+
+def test_okx_sizes_in_tenths_of_an_eth(tmp_path, monkeypatch):
+    """An OKX contract is 0.1 ETH: legs, takes, caps and orders go in 0.1 ETH steps there, whole ETH on Deribit."""
+    from plgo_options.execution import rails
+    from plgo_options.execution.from_optimizer import exchange_legs
+    from plgo_options.execution.models import BookDepth
+    from plgo_options.execution.threshold import ThresholdOrder, decide
+    trades = [
+        {"counterparty": "OKX", "opt": "C", "strike": 2400, "expiry": "2026-12-25", "qty": 12.34, "side": "Buy"},
+        {"counterparty": "OKX", "opt": "P", "strike": 2000, "expiry": "2026-12-25", "qty": 0.04, "side": "Sell"},
+        {"counterparty": "Deribit", "opt": "C", "strike": 2400, "expiry": "2026-12-25", "qty": 12.34, "side": "Buy"},
+    ]
+    legs, skipped = exchange_legs(trades)
+    assert [(x["venue"], x["qty"]) for x in legs] == [("okx", 12.3), ("deribit", 12)]
+    assert isinstance(legs[1]["qty"], int)                       # the Block RFQ's ratios take ints
+    assert [s["reason"] for s in skipped] == ["nets to 0.04, under 1 contract (0.1 ETH on OKX)"]
+
+    fair = {"fair": 90.0, "vega": 5.0, "iv": 0.6, "inside": True}
+    mk = lambda venue, qty: ThresholdOrder(1, NAME, "buy", qty, 0, NOW, NOW + H, 0.5, 0.7, 0.9, 25, venue=venue)  # noqa: E731
+    deep = BookDepth(NAME, [(0.029, 10.0)], [(0.03, 10.0)])
+    assert decide(mk("okx", 0.35), NOW, fair, 3000, deep).qty == pytest.approx(0.3)
+    d = decide(mk("deribit", 0.35), NOW, fair, 3000, deep)
+    assert d.action == "wait" and "under one contract (1 ETH)" in d.detail
+    thin = BookDepth(NAME, [(0.029, 10.0)], [(0.03, 0.25)])
+    assert decide(mk("okx", 5), NOW, fair, 3000, thin).qty == pytest.approx(0.2)
+
+    monkeypatch.setenv("EXEC_MAX_TAKE_CONTRACTS", "7.77")
+    monkeypatch.setenv("EXEC_MAX_DAY_CONTRACTS", "1000")
+    monkeypatch.setenv("EXEC_MAX_DAY_PREMIUM_USD", "1000000")
+    assert rails.take_size("testnet", 9, 0.1)[0] == pytest.approx(7.7)
+    assert rails.take_size("testnet", 9)[0] == 7
+
+    async def used(mode, since, venue="deribit"):
+        return 1000 - 2.37, 0.0                                  # 2.37 contracts left of the day's 1,000
+    monkeypatch.setattr(rails.store, "day_totals", used)
+    assert asyncio.run(rails.room("testnet", 5, 100, NOW, "okx"))[0] == pytest.approx(2.3)
+    assert asyncio.run(rails.room("testnet", 5, 100, NOW))[0] == 2
+
+
+def test_okx_orders_take_tenths_of_an_eth_on_the_page_and_in_the_bot(tmp_path, monkeypatch):
+    run = _db(tmp_path, "okx_tenths.db")
+
+    async def listed(_):
+        return {NAME}
+    monkeypatch.setattr(routes.okx_market, "listed", listed)
+    req = Request({"type": "http", "headers": [], "session": {}})
+    mk = lambda **kw: routes.OrderCreate(**({"instrument": NAME, "side": "buy", "qty": 2.5, "hours": 12,  # noqa: E731
+                                             "venue": "okx"} | kw))
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(4.0)}
+
+    async def okx_books(names):
+        return {NAME: _okx_book(-3.0)}
+
+    async def body():
+        with pytest.raises(HTTPException, match=r"whole number of contracts: 0.1 ETH on OKX"):
+            await routes.create(mk(qty=2.55), req)
+        with pytest.raises(HTTPException, match=r"whole number of contracts: 1 ETH on Deribit"):
+            await routes.create(mk(venue="deribit"), req)
+        oid = (await routes.create(mk(), req))["order"]["id"]
+        out = await bot.run_tick(NOW + 60, books, _off, okx_books_fn=okx_books)
+        assert out["orders"] == [{"id": oid, "action": "take", "qty": 2.5, "cost": pytest.approx(out["orders"][0]["cost"])}]
+        d = await store.order_detail(oid)
+        assert [f["qty"] for f in d["fills"]] == [2.5] and d["order"]["status"] == "filled"
+    run(body)

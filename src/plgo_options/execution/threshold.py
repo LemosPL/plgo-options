@@ -47,6 +47,17 @@ from .models import BookDepth, Side
 FINAL_HOUR = 3600.0   # the hard limit's stretch at the end is at most this long...
 FINAL_SHARE = 1.0     # ...and at most this share of the order's life (1.0: the full hour, if the order is that long)
 QTY_STEP = 1.0  # Deribit's minimum ETH option amount
+QTY_STEPS = {"deribit": QTY_STEP, "okx": 0.1}  # OKX: one contract (lotSz 1, minSz 1) is 0.1 ETH
+
+
+def venue_step(venue: str = "deribit") -> float:
+    """The smallest ETH option amount, and its increment, on ``venue``."""
+    return QTY_STEPS.get(venue, QTY_STEP)
+
+
+def floor_step(qty: float, step: float) -> float:
+    """qty rounded down to a whole number of ``step`` (0.30000000000000004 shown as 0.3)."""
+    return round(math.floor(qty / step + 1e-9) * step, 6)
 # RMS half-spreads (smile_fit.fit_error): above it the expiry's spline is not trusted and its
 # orders wait. Replayed on 3-11 Nov 2026 (2,161 snapshots): median 0.14, 99th percentile 0.85;
 # Deribit's 08:00 UTC expiry thins the books daily (1.4 to 5.0); 10 Nov's rich call wing peaked
@@ -168,9 +179,10 @@ class Decision:
 
 
 def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
-           qty_step: float = QTY_STEP, market: float | None = None, fee_rate: float | None = None) -> Decision:
+           qty_step: float | None = None, market: float | None = None, fee_rate: float | None = None) -> Decision:
     """What to take on this pass. ``fair`` is smile_fit.spline_fair's dict; ``market`` is market_vp's. The fee
-    is the order's venue's (exchange_quotes.option_fee_usd), at ``fee_rate`` when the account's is known."""
+    is the order's venue's (exchange_quotes.option_fee_usd), at ``fee_rate`` when the account's is known. Takes
+    are whole multiples of ``qty_step``, by default the venue's (1 ETH on Deribit, 0.1 on OKX)."""
     fee_fn = functools.partial(_fee, o.venue, fee_rate)
     th_vp = threshold_vp(o, now, market)
     th = th_vp * fair["vega"]
@@ -186,10 +198,10 @@ def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
     if not fair["inside"]:  # the spline extrapolates past its last strike: no fair value to trust
         return Decision("outside", th_vp, th, best, detail="strike outside the spline's quoted range")
     top, size, _ = costs[0]  # the top of the book only: never walk down the levels
-    take = math.floor(min(o.cap, o.remaining, size) / qty_step + 1e-9) * qty_step
+    take = floor_step(min(o.cap, o.remaining, size), qty_step or venue_step(o.venue))
     if best > th + 1e-9:   # a cost of exactly the floor (fee + one tick) takes
         return Decision("wait", th_vp, th, best,
                         detail=f"best ${best:.2f} > threshold ${th:.2f}")
     if take <= 0:
-        return Decision("wait", th_vp, th, best, detail=f"top of book shows {size:g}, under one contract")
+        return Decision("wait", th_vp, th, best, detail=f"top of book shows {size:g}, under one contract ({venue_step(o.venue):g} ETH)")
     return Decision("take", th_vp, th, best, take, top, best, detail=f"{take:g} at {top} ETH")

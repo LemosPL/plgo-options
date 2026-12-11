@@ -37,6 +37,7 @@ from plgo_options.execution import bot, from_optimizer, leftovers, markouts, okx
 from plgo_options.execution.deribit import ConnectorError, testnet_configured
 from plgo_options.execution.okx import demo_configured as okx_demo_configured
 from plgo_options.execution.okx import demo_connector as okx_demo_connector
+from plgo_options.execution.threshold import venue_step
 from plgo_options.execution import store
 from plgo_options.market_data.smile_recorder import RateLimited
 from plgo_options.pricing.smile_fit import parse_exp
@@ -175,8 +176,9 @@ async def _check(req: OrderCreate, now: float) -> str | None:
         return "instrument must look like ETH-25DEC26-2500-C"
     if not req.start_vp <= req.end_vp <= req.hard_vp:
         return "thresholds must satisfy start_vp <= end_vp <= hard_vp"
-    if req.qty != int(req.qty):
-        return "qty must be a whole number of contracts"
+    step = venue_step(req.venue)
+    if abs(req.qty / step - round(req.qty / step)) > 1e-6:
+        return f"qty must be a whole number of contracts: {step:g} ETH on {from_optimizer.VENUES[req.venue]}"
     if parse_exp(req.instrument.split("-")[1]).timestamp() <= now + req.hours * 3600:
         return "the option expires before the deadline"
     if req.venue == "okx":

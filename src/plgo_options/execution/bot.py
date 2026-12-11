@@ -73,7 +73,7 @@ from .models import BookDepth, BookTop, OrderIntent, OrderStatus
 from .deribit import ConnectorError, testnet_connector
 from .okx import demo_connector as okx_demo_connector
 from .paper import PaperConnector, deribit_option_fee, okx_option_fee
-from .threshold import MARKET_LOOKBACK, MAX_FIT_ERROR, QTY_STEP, ThresholdOrder, decide, market_vp
+from .threshold import MARKET_LOOKBACK, MAX_FIT_ERROR, ThresholdOrder, decide, market_vp, venue_step
 
 LOCK, LOCK_TTL = "exec_tick", 120.0
 PERIOD, SPAN = 5.0, 55.0   # a pass every 5 s, for 55 s of each scheduler minute
@@ -248,9 +248,9 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
             detail = f"{acct} halted by a failed position check: {halt['reason']}; clear it on the page"
             await _tick(o, now, "halted", record, detail=detail, **ctx)
             return {"id": o.id, "action": "halted", "detail": detail}
-        qty, cut = rails.take_size(o.mode, d.qty)
+        qty, cut = rails.take_size(o.mode, d.qty, venue_step(o.venue))
         qty, why = await rails.room(o.mode, qty, d.limit_price * S, now, o.venue)
-        if qty < QTY_STEP:
+        if qty < venue_step(o.venue):
             await _tick(o, now, "day_cap", record, detail=why + ": nothing sent", **ctx)
             return {"id": o.id, "action": "day_cap", "detail": why}
         cut = why or cut
@@ -308,10 +308,11 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
     await store.add_fills(o.id, fills)
     await _tick(o, now, "take", record, qty=st.filled_qty, detail=d.detail if qty == d.qty else f"{d.detail}; cut to {qty:g} by the {cut}", **ctx)
     if o.mode != "paper":  # the account must show what we just recorded, or nothing more is sent in this mode
-        if bad := await rails.reconcile(conn, o.instrument, before, st.filled_qty if o.side == "buy" else -st.filled_qty):
+        if bad := await rails.reconcile(conn, o.instrument, before, st.filled_qty if o.side == "buy" else -st.filled_qty,
+                                        step=venue_step(o.venue)):
             await store.set_halt(acct, bad, now)
             await store.add_tick(o.id, now + 0.001, "mismatch", detail=f"{bad}: {acct} halted")
-    if o.remaining - st.filled_qty < QTY_STEP:
+    if o.remaining - st.filled_qty < venue_step(o.venue) - 1e-9:
         await store.set_status(o.id, "filled")
     return {"id": o.id, "action": "take", "qty": st.filled_qty, "cost": d.est_cost}
 
@@ -363,7 +364,7 @@ async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bo
             note = f"deadline passed with {o.remaining:g} of {o.qty:g} unfilled"
             await store.add_tick(o.id, now, "expired", detail=note)
             await store.set_status(o.id, "expired", note)
-            if o.leftover_rfq and o.remaining >= QTY_STEP:
+            if o.leftover_rfq and o.remaining >= venue_step(o.venue):
                 await store.set_leftover(o.id, leftovers.initial(o, now))
             out["orders"].append({"id": o.id, "action": "expired", "detail": note})
         else:

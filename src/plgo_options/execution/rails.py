@@ -33,7 +33,7 @@ from plgo_options import config
 
 from . import store
 from .deribit import ConnectorError, DeribitError, deribit_keys, get_connector, testnet_connector
-from .threshold import QTY_STEP
+from .threshold import QTY_STEP, floor_step, venue_step
 
 VENUE_MODES = ("testnet", "live")
 # Each exchange account has its own halts and daily caps, keyed by its scope: Deribit's by the mode alone
@@ -103,12 +103,12 @@ def check_create(mode: str, confirmed: bool) -> str | None:
     return None
 
 
-def take_size(mode: str, qty: float) -> tuple[float, str]:
-    """A take of qty contracts cut to the per-take cap, and why if cut."""
+def take_size(mode: str, qty: float, step: float = QTY_STEP) -> tuple[float, str]:
+    """A take of qty contracts cut to the per-take cap (whole ``step``s), and why if cut."""
     cap = caps()["take_contracts"]
     if qty <= cap:
         return qty, ""
-    return (cap // QTY_STEP) * QTY_STEP, f"{mode} per-take cap: {cap:g} contracts an IOC (EXEC_MAX_TAKE_CONTRACTS)"
+    return floor_step(cap, step), f"{mode} per-take cap: {cap:g} contracts an IOC (EXEC_MAX_TAKE_CONTRACTS)"
 
 
 def day_start(now: float) -> float:
@@ -125,7 +125,7 @@ async def room(mode: str, qty: float, price_usd: float, now: float, venue: str =
     left_q = c["day_contracts"] - used_q
     left_p = c["day_premium_usd"] - used_p
     allowed = min(qty, left_q, left_p / price_usd if price_usd > 0 else qty)
-    allowed = max(0.0, (allowed // QTY_STEP) * QTY_STEP)
+    allowed = max(0.0, floor_step(allowed, venue_step(venue)))
     if allowed >= qty:
         return qty, ""
     return allowed, (f"{mode} daily cap: {used_q:g} of {c['day_contracts']:g} contracts and "
@@ -139,7 +139,8 @@ async def position(conn: Any, instrument: str) -> float:
 SLEEP: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
-async def reconcile(conn: Any, instrument: str, before: float, change: float, tries: int = 3) -> str | None:
+async def reconcile(conn: Any, instrument: str, before: float, change: float, tries: int = 3,
+                    step: float = QTY_STEP) -> str | None:
     """None when the position moved by ``change`` since ``before``; otherwise what is wrong.
     Deribit can take a moment to show a trade in positions: read up to ``tries`` times."""
     after = None
@@ -149,7 +150,7 @@ async def reconcile(conn: Any, instrument: str, before: float, change: float, tr
         except ConnectorError as ex:
             after, err = None, str(ex)
         else:
-            if abs(after - before - change) < QTY_STEP / 2:
+            if abs(after - before - change) < step / 2:
                 return None
         if i < tries - 1:
             await SLEEP(0.5)
@@ -223,7 +224,7 @@ async def margin_check(mode: str, orders: list[dict[str, Any]], open_orders: lis
         held[name] = pos + signed
         sim[name] = sim.get(name, 0.0) + signed
         opens = abs(signed) - closes
-        if opens >= (1 if name == PERP else QTY_STEP):
+        if opens >= (1 if name == PERP else venue_step(o.get("venue", "deribit"))):
             need += await paced(conn.order_margin, name, o["side"], opens, mark)
     method = "sum of each order's margin"
     if "pm" in model.split("_")[-1] and sim:
