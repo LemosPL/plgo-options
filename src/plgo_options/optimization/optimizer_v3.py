@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -136,9 +137,18 @@ DERIBIT = "deribit"
 OKX = "okx"
 DERIBIT_PERP_IM_PCT = 4.0
 # Each exchange account is margined on its own (run_lp's deribit_margin_usd, okx_margin_usd):
-# legs on one never offset the other's. OKX's legs use Deribit's standard-margin formula
-# above until checked against OKX's own margin rules.
+# legs on one never offset the other's. An OKX perp trade is hedged on Deribit (the execution
+# bot trades no OKX perp), so its margin is Deribit's.
+# OKX (its "Option Margin" help page, unified account outside portfolio margin, Aug 2026), per ETH:
+#   short option   max(0.10, 0.15 - OTM / F) x margin factor + mark, in ETH (x the index for USD),
+#                  OTM against the same-expiry forward F (here spot: the run has no forward)
+#   long option    its premium
+# The margin factor rises with the account's position tier (all its short options and sell
+# orders); OKX publishes no table, so the base tier's 1.0 unless OKX_OPTION_MARGIN_FACTOR says
+# otherwise. At 1.0 this is Deribit's formula; OKX's portfolio margin nets the whole book instead,
+# which the execution bot's own check (OKX's position builder) prices when the orders are created.
 MARGIN_VENUES = {DERIBIT: "Deribit", OKX: "OKX"}
+OKX_MARGIN_FACTOR = float(os.environ.get("OKX_OPTION_MARGIN_FACTOR") or 1.0)
 
 
 def exchange_fee_usd(leg, spot: float) -> float:
@@ -159,6 +169,32 @@ def deribit_short_im_usd(opt: str, strike: float, spot: float, mark_usd: float) 
     """Deribit's standard initial margin of one short ETH option, USD."""
     otm = max(0.0, strike - spot) if opt == "C" else max(0.0, spot - strike)
     return max(0.15 * spot - otm, 0.10 * spot) + max(float(mark_usd), 0.0)
+
+
+def okx_short_im_usd(opt: str, strike: float, spot: float, mark_usd: float,
+                     factor: float | None = None, forward: float | None = None) -> float:
+    """OKX's initial margin of one short ETH option (0.1 ETH contracts: per ETH here), USD."""
+    F = float(forward or spot)
+    otm = max(0.0, strike - F) if opt == "C" else max(0.0, F - strike)
+    k = OKX_MARGIN_FACTOR if factor is None else float(factor)
+    return max(0.10, 0.15 - otm / F) * k * spot + max(float(mark_usd), 0.0)
+
+
+def margin_venue(counterparty: str, opt: str) -> str | None:
+    """The exchange account a trade with ``counterparty`` is margined on, or None for a dealer:
+    its own, except a perp traded with OKX, which the bot hedges on Deribit."""
+    venue = str(counterparty or "").strip().lower()
+    if venue not in MARGIN_VENUES:
+        return None
+    return DERIBIT if opt == "F" else venue
+
+
+def margin_leg(venue: str, opt: str, strike: float, spot: float, price: float) -> dict:
+    """A leg's margin per contract on ``venue``'s account (deribit_margin_used's im and premium)."""
+    if opt == "F":
+        return {"perp": True, "im": DERIBIT_PERP_IM_PCT / 100.0 * price, "premium": 0.0}
+    short = okx_short_im_usd if venue == OKX else deribit_short_im_usd
+    return {"perp": False, "im": short(opt, float(strike), float(spot), price), "premium": price}
 
 
 def deribit_margin_used(legs: dict, net_by_key: dict) -> dict[str, float]:
@@ -3992,22 +4028,20 @@ class OptimizerV3(BaseOptimizer):
         net_by_key: dict[str, float] = {}
         net_no_box: dict[str, float] = {}
         for t in trades:
-            if (str(t.get("counterparty") or "").strip().lower() != venue or not t.get("qty")
+            if (margin_venue(t.get("counterparty"), t.get("opt")) != venue or not t.get("qty")
                     or t.get("strategy") == "ROLL_UNWIND"):   # closes a held leg: frees margin, not counted
                 continue
             inst = t["instrument"]
             if inst not in final_legs:   # a leg no candidate trades (e.g. a box neutralizer's)
-                perp, price = t.get("opt") == "F", float(t.get("bs_price_usd") or 0.0)
-                final_legs[inst] = {
-                    "existing": 0.0, "perp": perp, "premium": 0.0 if perp else price,
-                    "im": DERIBIT_PERP_IM_PCT / 100.0 * price if perp
-                    else deribit_short_im_usd(t["opt"], float(t["strike"]), float(self.spot), price)}
+                final_legs[inst] = {"existing": 0.0, **margin_leg(venue, t["opt"], t.get("strike") or 0.0, self.spot,
+                                                                   float(t.get("bs_price_usd") or 0.0))}
             net_by_key[inst] = net_by_key.get(inst, 0.0) + float(t["qty"])
             if t.get("strategy") != "BOX_NEUTRALIZER":
                 net_no_box[inst] = net_no_box.get(inst, 0.0) + float(t["qty"])
         used = deribit_margin_used(final_legs, net_by_key)
         box_usd = used["total_usd"] - deribit_margin_used(final_legs, net_no_box)["total_usd"]
         report = {"limit_usd": limit_usd, "perp_im_pct": DERIBIT_PERP_IM_PCT,
+                  "margin_factor": OKX_MARGIN_FACTOR if venue == OKX else None,
                   **{k: round(v, 2) for k, v in used.items()},
                   # of which the box neutralizer's box at this exchange, which the LP does not see
                   "box_usd": round(box_usd, 2),
@@ -4035,17 +4069,12 @@ class OptimizerV3(BaseOptimizer):
         legs: dict[str, dict] = {}
         for j, c in enumerate(candidates):
             for leg, sign, kind in self._candidate_trade_legs(c, 1):
-                if str(getattr(leg, "counterparty", "") or "").strip().lower() != venue:
+                if margin_venue(getattr(leg, "counterparty", ""), leg.opt) != venue:
                     continue
                 name = self._leg_instrument(leg)
                 price = float(getattr(leg, "bs_price_usd", 0.0) or 0.0)
-                perp = leg.opt == "F"
-                d = legs.setdefault(name, {
-                    "members": [], "existing": 0.0, "perp": perp,
-                    "im": DERIBIT_PERP_IM_PCT / 100.0 * price if perp
-                    else deribit_short_im_usd(leg.opt, float(leg.strike), float(self.spot), price),
-                    "premium": 0.0 if perp else price,
-                })
+                d = legs.setdefault(name, {"members": [], "existing": 0.0,
+                                           **margin_leg(venue, leg.opt, leg.strike, self.spot, price)})
                 d["members"].append((j, float(sign)))
                 if kind == "NAKED" and getattr(c, "existing_qty", 0.0):
                     d["existing"] = float(c.existing_qty)
