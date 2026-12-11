@@ -32,18 +32,34 @@ router = APIRouter()
 client = DeribitClient()
 
 
+def _level_band(signed_qty: float, stop_loss, take_profit) -> tuple[float, float]:
+    """Spot band a forward stays open in, from its stop / target (None = no limit)."""
+    sl = float(stop_loss) if stop_loss and float(stop_loss) > 0 else None
+    tp = float(take_profit) if take_profit and float(take_profit) > 0 else None
+    below, above = (sl, tp) if signed_qty > 0 else (tp, sl)
+    return (below if below is not None else float("-inf"), above if above is not None else float("inf"))
+
+
 def _forward_positions(book: dict, ladder: list[float], horizons: list[int],
                        decay_cal: list[dict], spot: float, asset: str) -> list[dict]:
     """Open forwards shaped like /pnl positions: curves over the spot ladder
     per horizon, value qty x (S x (1 + carry x T_rem) - K), T_rem = days left
-    after the horizon (cash settlement past maturity)."""
+    after the horizon (cash settlement past maturity).
+
+    A stop loss / take profit (forward_levels, set on Trade Management or the
+    Forwards Monitor) closes the forward there: past a level the value is
+    frozen at the value AT the level (spot clipped to the band). Long: stop
+    below, target above; short: target below, stop above. The ladder is spot
+    at the horizon, so a level counts as hit whenever spot is past it."""
     carry = float(book.get("carry") or 0.0)
     out = []
     for t in book.get("trades") or []:
         q, K, dtm = float(t["signed_qty"]), float(t["forward_price"]), float(t["days_to_maturity"])
+        lo, hi = _level_band(q, t.get("stop_loss"), t.get("take_profit"))
 
-        def val(S: float, h: float) -> float:
+        def val(S: float, h: float, q=q, K=K, dtm=dtm, lo=lo, hi=hi) -> float:
             T = max(dtm - h, 0.0) / 365.0
+            S = min(max(S, lo), hi)
             return q * (S * (1.0 + carry * T) - K)
 
         curves = {str(h): [round(val(S, h), 2) for S in ladder] for h in horizons}

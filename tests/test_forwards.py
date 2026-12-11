@@ -460,3 +460,36 @@ def test_book_a_forward_as_a_call_put_pair(monkeypatch):
     with pytest.raises(HTTPException):                                       # maturity before trade date
         asyncio.run(route.book_as_options(route.AsOptionsIn(**{**body, "maturity_date": "2026-11-01"}), REQ))
     asyncio.run(db.close())
+
+
+def test_book_and_amend_take_profit_stop_loss(monkeypatch):
+    _with_db(monkeypatch, spot=1.0)
+    a = _book(take_profit=0.9, stop_loss=1.2)
+    book = asyncio.run(route.build_forward_book("FIL", 1.0, today=date(2026, 10, 28)))
+    t = book["trades"][0]
+    assert (t["take_profit"], t["stop_loss"]) == (0.9, 1.2)
+
+    # Wrong way round for a sell: rejected, nothing changes.
+    with pytest.raises(HTTPException):
+        asyncio.run(route.amend_forward(a["id"], route.ForwardEdit(take_profit=1.3, stop_loss=1.2), REQ))
+    # An amend without the levels leaves them; sending them null clears them.
+    asyncio.run(route.amend_forward(a["id"], route.ForwardEdit(qty=2_000_000), REQ))
+    t = asyncio.run(route.build_forward_book("FIL", 1.0, today=date(2026, 10, 28)))["trades"][0]
+    assert (t["take_profit"], t["stop_loss"], t["qty"]) == (0.9, 1.2, 2_000_000)
+    asyncio.run(route.amend_forward(a["id"], route.ForwardEdit(take_profit=None, stop_loss=1.25), REQ))
+    t = asyncio.run(route.build_forward_book("FIL", 1.0, today=date(2026, 10, 28)))["trades"][0]
+    assert (t["take_profit"], t["stop_loss"]) == (None, 1.25)
+
+
+def test_forward_curves_stop_at_take_profit_and_stop_loss():
+    from plgo_options.web.routes.portfolio import _forward_positions
+    base = {"id": 7, "counterparty": "Flowdesk", "maturity_date": "2026-11-27", "days_to_maturity": 30,
+            "theta": 0.0, "fair_forward": 2400.0, "mtm": 0.0}
+    short = {**base, "side": "sell", "signed_qty": -10.0, "forward_price": 3000.0, "delta": -10.0,
+             "take_profit": 2500.0, "stop_loss": 3300.0}
+    long_ = {**base, "id": 8, "side": "buy", "signed_qty": 10.0, "forward_price": 3000.0, "delta": 10.0,
+             "take_profit": 3500.0, "stop_loss": None}
+    rows = _forward_positions({"carry": 0.0, "trades": [short, long_]}, [2000.0, 3000.0, 4000.0], [0],
+                              [{"days": 0}], 3000.0, "ETH")
+    assert rows[0]["payoff_by_horizon"]["0"] == [pytest.approx(5_000), 0.0, pytest.approx(-3_000)]
+    assert rows[1]["payoff_by_horizon"]["0"] == [pytest.approx(-10_000), 0.0, pytest.approx(5_000)]

@@ -4502,6 +4502,12 @@
           <label class="modal-field">Ticket / ref
             <input type="text" id="tf-fwd-ref">
           </label>
+          <label class="modal-field tf-fwd-levels-field" title="Take profit: spot price the forward is closed at in profit (below the stop for a sell, above it for a buy). Blank = none. The Portfolio P&amp;L curves stop gaining past it. Same level as on the Forwards Monitor.">Take profit ($)
+            <input type="number" id="tf-fwd-tp" step="any" min="0" placeholder="none">
+          </label>
+          <label class="modal-field tf-fwd-levels-field" title="Stop loss: spot price the forward is closed at (above the take profit for a sell, below it for a buy). Blank = none. The Portfolio P&amp;L curves stop losing past it. Same level as on the Forwards Monitor.">Stop loss ($)
+            <input type="number" id="tf-fwd-sl" step="any" min="0" placeholder="none">
+          </label>
           <label class="modal-field" style="grid-column:1 / -1">Note
             <input type="text" id="tf-fwd-note" placeholder="e.g. cash-settled vs Deribit 0800 UTC fixing">
           </label>
@@ -4736,7 +4742,7 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=234"></script>
+<script src="/static/app.js?v=235"></script>
 <script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>

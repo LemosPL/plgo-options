@@ -153,6 +153,10 @@ class ForwardIn(BaseModel):
     maturity_date: str
     external_ref: str = ""
     note: str = ""
+    # Stop loss / take profit (spot prices), stored in forward_levels like the
+    # Forwards Monitor's; blank = none.
+    stop_loss: float | None = Field(default=None, gt=0)
+    take_profit: float | None = Field(default=None, gt=0)
 
 
 class ForwardEdit(BaseModel):
@@ -165,6 +169,9 @@ class ForwardEdit(BaseModel):
     maturity_date: str | None = None
     external_ref: str | None = None
     note: str | None = None
+    # Sent = set (null clears); left out = levels untouched.
+    stop_loss: float | None = Field(default=None, gt=0)
+    take_profit: float | None = Field(default=None, gt=0)
 
 
 class SettleIn(BaseModel):
@@ -232,12 +239,30 @@ async def get_book(asset: str = "ETH"):
     return book
 
 
+async def _save_levels(db, fid: int, asset: str, side: str, stop_loss, take_profit, user: str) -> None:
+    """A forward's stop / target, kept in forward_levels under fwd:<id> (the
+    Forwards Monitor's store), keeping any note already there."""
+    key = f"fwd:{fid}"
+    note = ((await repo.get_levels(db, asset)).get(key) or {}).get("note") or ""
+    await repo.set_levels(db, key, asset, stop_loss, take_profit, note, user)
+
+
+def _check_levels(side: str, stop_loss, take_profit) -> None:
+    err = fwd.check_levels_order(side, stop_loss, take_profit)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+
+
 @router.post("/trades")
 async def book_forward(body: ForwardIn, request: Request):
     f = _check(body.model_dump())
+    sl, tp = f.pop("stop_loss", None), f.pop("take_profit", None)
+    _check_levels(f["side"], sl, tp)
     db = await get_db()
     await repo.ensure_tables(db)
     fid = await repo.insert_forward(db, f, _user(request))
+    if sl is not None or tp is not None:
+        await _save_levels(db, fid, f["asset"].upper(), f["side"], sl, tp, _user(request))
     return await repo.get_forward(db, fid)
 
 
@@ -247,10 +272,17 @@ async def amend_forward(fid: int, body: ForwardEdit, request: Request):
     row = await repo.get_forward(db, fid)
     if not row or row["status"] != "open":
         raise HTTPException(status_code=404, detail="No open forward with that id")
-    f = {k: v for k, v in body.model_dump().items() if v is not None}
+    levels_sent = bool({"stop_loss", "take_profit"} & body.model_fields_set)
+    sl, tp = body.stop_loss, body.take_profit
+    f = {k: v for k, v in body.model_dump().items() if v is not None and k not in ("stop_loss", "take_profit")}
     merged = _check({**{k: row[k] for k in ("trade_date", "maturity_date")}, **f})
     f.update({k: merged[k] for k in f})
+    if levels_sent:
+        _check_levels(f.get("side") or row["side"], sl, tp)
     await repo.update_forward(db, fid, f, _user(request))
+    if levels_sent:
+        await _save_levels(db, fid, (f.get("asset") or row["asset"]).upper(), f.get("side") or row["side"],
+                           sl, tp, _user(request))
     return await repo.get_forward(db, fid)
 
 

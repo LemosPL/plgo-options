@@ -966,10 +966,10 @@ function pricingPerpStops(l) {
   const tp = parseFloat(l.tp), sl = parseFloat(l.sl);
   const hasTp = Number.isFinite(tp) && tp > 0, hasSl = Number.isFinite(sl) && sl > 0;
   const buy = l.side === "buy";
-  if (hasTp && (buy ? tp <= K : tp >= K))
-    return { err: `Perp ${l.side} at ${K}: the take profit (${tp}) must be ${buy ? "above" : "below"} the entry.` };
-  if (hasSl && (buy ? sl >= K : sl <= K))
-    return { err: `Perp ${l.side} at ${K}: the stop loss (${sl}) must be ${buy ? "below" : "above"} the entry.` };
+  // Only the order is checked: a trailing stop can sit past the entry
+  // (a short at 2346.5 with its stop moved down to 2236.5 locks in profit).
+  if (hasTp && hasSl && (buy ? sl >= tp : sl <= tp))
+    return { err: `Perp ${l.side} at ${K}: the stop loss (${sl}) must be ${buy ? "below" : "above"} the take profit (${tp}).` };
   const below = buy ? (hasSl ? sl : null) : (hasTp ? tp : null);
   const above = buy ? (hasTp ? tp : null) : (hasSl ? sl : null);
   return { tp: hasTp ? tp : null, sl: hasSl ? sl : null, lo: below ?? -Infinity, hi: above ?? Infinity };
@@ -2818,6 +2818,8 @@ function tmEditForward(fid) {
   document.getElementById("tf-fwd-price").value = f.forward_price;
   document.getElementById("tf-fwd-ref").value = f.external_ref || "";
   document.getElementById("tf-fwd-note").value = f.note || "";
+  document.getElementById("tf-fwd-tp").value = f.take_profit ?? "";
+  document.getElementById("tf-fwd-sl").value = f.stop_loss ?? "";
   // Amending edits the forward itself; the call/put option is for new bookings.
   document.getElementById("tf-fwd-asopt").checked = false;
   tfSyncAsOptions();
@@ -2828,6 +2830,8 @@ function tmEditForward(fid) {
 function tfSyncAsOptions() {
   const on = document.getElementById("tf-fwd-asopt")?.checked;
   document.querySelectorAll(".tf-fwd-asopt-field").forEach(el => { el.style.display = on ? "" : "none"; });
+  // A call/put pair's stop / target are set on the Forwards Monitor.
+  document.querySelectorAll(".tf-fwd-levels-field").forEach(el => { el.style.display = on ? "none" : ""; });
 }
 document.getElementById("tf-fwd-asopt")?.addEventListener("change", tfSyncAsOptions);
 
@@ -2844,6 +2848,15 @@ async function tfSaveForward() {
     external_ref: document.getElementById("tf-fwd-ref").value.trim(),
     note: document.getElementById("tf-fwd-note").value.trim(),
   };
+  // Stop / target (blank = none; on an amend, blank clears it).
+  const lvl = id => { const v = parseFloat(document.getElementById(id).value); return v > 0 ? v : null; };
+  body.take_profit = lvl("tf-fwd-tp");
+  body.stop_loss = lvl("tf-fwd-sl");
+  if (body.take_profit && body.stop_loss
+      && (body.side === "buy" ? !(body.stop_loss < body.take_profit) : !(body.stop_loss > body.take_profit))) {
+    alert(`For a ${body.side === "buy" ? "buy (long)" : "sell (short)"} forward the stop loss must be ${body.side === "buy" ? "below" : "above"} the take profit.`);
+    return;
+  }
   if (!body.counterparty || !(body.qty > 0) || !(body.forward_price > 0) || !body.trade_date || !body.maturity_date) {
     alert("Fill in counterparty, trade date, maturity, qty and forward price.");
     return;
@@ -2879,7 +2892,8 @@ async function tfSaveForward() {
     }
     return;
   }
-  if (!confirm(`${verb}: ${body.side === "buy" ? "BUY" : "SELL"} ${body.qty.toLocaleString()} ${body.asset} forward @ ${body.forward_price} with ${body.counterparty}, maturity ${body.maturity_date}?`)) return;
+  const lvlTxt = [body.take_profit ? `TP ${body.take_profit}` : "", body.stop_loss ? `SL ${body.stop_loss}` : ""].filter(Boolean).join(" / ");
+  if (!confirm(`${verb}: ${body.side === "buy" ? "BUY" : "SELL"} ${body.qty.toLocaleString()} ${body.asset} forward @ ${body.forward_price} with ${body.counterparty}, maturity ${body.maturity_date}${lvlTxt ? `, ${lvlTxt}` : ""}?`)) return;
   try {
     const r = await fetch(fid ? `/api/forwards/trades/${fid}` : "/api/forwards/trades", {
       method: fid ? "PUT" : "POST", credentials: "same-origin",
@@ -2890,6 +2904,8 @@ async function tfSaveForward() {
       throw new Error(typeof j.detail === "string" ? j.detail : (j.detail || []).map(d => d.msg).join("; ") || r.statusText);
     }
     document.getElementById("modal-trade").style.display = "none";
+    // Levels change the Portfolio P&L curves: drop the cached /pnl.
+    if (typeof tmInvalidatePortfolio === "function") tmInvalidatePortfolio();
     await tmLoad();
     if (typeof fwReload === "function") fwReload();
   } catch (err) {
@@ -2910,6 +2926,7 @@ function tmOpenModal(trade = null) {
   if (qtyUnit) qtyUnit.textContent = currentAsset;
 
   document.getElementById("tf-fwd-id").value = "";
+  ["tf-fwd-tp", "tf-fwd-sl"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
   const $asopt = document.getElementById("tf-fwd-asopt");
   if ($asopt) {
     $asopt.checked = false;
