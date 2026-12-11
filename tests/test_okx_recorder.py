@@ -86,3 +86,49 @@ def test_deribit_side_is_one_quote_feed_and_one_summary_call():
     rows = asyncio.run(rec._deribit(_Client(), list(DBT_QUOTES), feed_fn=lambda: feed))
     assert feed.names == list(DBT_QUOTES) and feed.closed
     assert len(rows) == 2 and {r["mark_iv"] for r in rows} == {70.0, 80.0}
+
+
+def _snaps(*outcomes):
+    """A snapshot_fn giving each outcome in turn: an exception to raise, or (rows, errors)."""
+    left = list(outcomes)
+
+    async def snap(n):
+        x = left.pop(0)
+        if isinstance(x, BaseException):
+            raise x
+        return x
+    return snap, left
+
+
+def test_a_tick_lost_to_the_network_is_taken_again(tmp_path):
+    import httpx
+    import pytest
+    waited = []
+
+    async def sleep(s):
+        waited.append(s)
+    dns = httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known")
+    snap, left = _snaps(dns, httpx.ConnectTimeout(""), (_rows(), []))
+    out = asyncio.run(rec.record_tick(tmp_path, waits=(10, 30, 60), sleep=sleep, snapshot_fn=snap))
+    assert out["retries"] == 2 and waited == [10, 30] and out["rows"] == {"deribit": 2, "okx": 2} and not left
+    assert rec.days(tmp_path)[out["asof"][:10]]["files"] == 1
+
+    # one venue missing: taken again; still missing after the last try, the best one is written
+    dbt_only = [r for r in _rows() if r["venue"] == "deribit"]
+    snap, left = _snaps((dbt_only, ["okx 2027-03-26: ReadTimeout"]), (_rows(), []))
+    assert asyncio.run(rec.record_tick(tmp_path, waits=(1,), sleep=sleep, snapshot_fn=snap))["rows"]["okx"] == 2
+    snap, left = _snaps((dbt_only, ["okx: x"]), ([], ["deribit: y", "okx: x"]))
+    out = asyncio.run(rec.record_tick(tmp_path, waits=(1,), sleep=sleep, snapshot_fn=snap))
+    assert out["rows"] == {"deribit": 2, "okx": 0} and out["errors"] == ["okx: x"] and out["retries"] == 1
+
+    # the network down throughout: fails after every try; a bug is not retried
+    snap, left = _snaps(dns, dns)
+    with pytest.raises(RuntimeError, match=r"nodename.*after 2 tries"):
+        asyncio.run(rec.record_tick(tmp_path, waits=(1,), sleep=sleep, snapshot_fn=snap))
+    snap, left = _snaps(KeyError("result"), (_rows(), []))
+    with pytest.raises(KeyError):
+        asyncio.run(rec.record_tick(tmp_path, waits=(1,), sleep=sleep, snapshot_fn=snap))
+    assert len(left) == 1
+    req = httpx.Request("GET", "https://www.okx.com")
+    assert rec.transient(httpx.HTTPStatusError("", request=req, response=httpx.Response(503, request=req)))
+    assert not rec.transient(httpx.HTTPStatusError("", request=req, response=httpx.Response(400, request=req)))

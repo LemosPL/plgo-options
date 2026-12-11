@@ -21,6 +21,11 @@ sizes are converted. Files written before 8 Dec 2026 13:30 UTC were rewritten th
 way. mark_iv in %, forward in USD. ts_ms is the venue's clock, recv_ms
 ours. ~260 rows, a few KB gzipped, per tick: ~2 MB a day at one tick per 5 minutes.
 Public endpoints only, no API key; nothing here places an order.
+
+A tick that fails on the network (no DNS, a timeout, a 429 or 5xx), or gets one venue only,
+is taken again after RETRY_WAITS: on a laptop the tick launchd runs on wake comes before the
+network (7-11 Dec 2026: 26 of ~130 hourly ticks lost to "nodename nor servname"). The whole
+snapshot is retried, so both venues' quotes stay within a second of each other.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ import gzip
 import io
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
@@ -44,6 +49,7 @@ from .smile_recorder import API as DERIBIT_API, quarterlies
 OKX_API = "https://www.okx.com/api/v5"
 OKX_FAMILY = "ETH-USD"
 OKX_CONTRACT_ETH = 0.1  # ETH-USD option: ctVal 1 x ctMult 0.1 (public/instruments)
+RETRY_WAITS = (10.0, 30.0, 60.0)  # seconds before each retry: ~100 s in all, inside Cloud Run's 300 s
 COLUMNS = ["venue", "expiry", "strike", "cp", "bid", "bid_amount", "ask", "ask_amount",
            "mark_iv", "forward", "ts_ms", "recv_ms"]
 
@@ -169,16 +175,47 @@ def write(rows: list[dict], root: Path, now: dt.datetime) -> Path:
     return path
 
 
-async def record_tick(root: Path | None = None, n_expiries: int = 2) -> dict:
+def transient(ex: BaseException) -> bool:
+    """A failure the next try may not see: the network (DNS, connect, timeout) or a 429 / 5xx."""
+    if isinstance(ex, httpx.HTTPStatusError):
+        return ex.response.status_code == 429 or ex.response.status_code >= 500
+    return isinstance(ex, (httpx.TransportError, OSError, asyncio.TimeoutError))
+
+
+async def record_tick(root: Path | None = None, n_expiries: int = 2, waits: tuple[float, ...] = RETRY_WAITS,
+                      sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                      snapshot_fn: Callable[[int], Awaitable[tuple[list[dict], list[str]]]] | None = None) -> dict:
+    """One tick: the snapshot, taken again after each of ``waits`` while it fails on the network or
+    misses a venue; the best one got (most rows) is written. ``retries`` says how many it took."""
     root = root or data_root()
+    snap = snapshot_fn or snapshot
+    best: tuple[list[dict], list[str]] | None = None
+    failed: list[str] = []
+    tries = 0
+    for i, wait in enumerate((0.0, *waits)):
+        if wait:
+            await sleep(wait)
+        tries = i
+        try:
+            rows, errors = await snap(n_expiries)
+        except Exception as ex:
+            if not transient(ex):
+                raise
+            failed.append(f"{type(ex).__name__}: {ex}")
+            continue
+        if best is None or len(rows) > len(best[0]):
+            best = (rows, errors)
+        if not errors:
+            break
+    if best is None or not best[0]:
+        why = "; ".join(best[1]) if best else failed[-1]
+        raise RuntimeError(f"{why} (after {tries + 1} tries)")
+    rows, errors = best
     now = dt.datetime.now(dt.timezone.utc)
-    rows, errors = await snapshot(n_expiries)
-    if not rows:
-        raise RuntimeError("; ".join(errors) or "no quotes from either venue")
     path = write(rows, root, now)
     n = {v: sum(r["venue"] == v for r in rows) for v in ("deribit", "okx")}
     return {"asof": now.isoformat(timespec="seconds"), "file": str(path), "rows": n,
-            "expiries": sorted({r["expiry"] for r in rows}), "errors": errors}
+            "expiries": sorted({r["expiry"] for r in rows}), "errors": errors, "retries": tries}
 
 
 def days(root: Path | None = None) -> dict[str, dict]:

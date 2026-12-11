@@ -78,7 +78,8 @@ def once(until: str | None) -> None:
     try:
         r = asyncio.run(rec.record_tick(root=DATA))
         log(f"tick {r['file'].rsplit('/', 2)[-2:]} rows {r['rows']} expiries {r['expiries']}"
-            + (f" errors {r['errors']}" if r["errors"] else ""))
+            + (f" errors {r['errors']}" if r["errors"] else "")
+            + (f" (after {r['retries']} retr{'y' if r['retries'] == 1 else 'ies'})" if r.get("retries") else ""))
     except Exception as e:
         log(f"tick failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
 
