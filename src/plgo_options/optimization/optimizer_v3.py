@@ -137,8 +137,9 @@ DERIBIT = "deribit"
 OKX = "okx"
 DERIBIT_PERP_IM_PCT = 4.0
 # Each exchange account is margined on its own (run_lp's deribit_margin_usd, okx_margin_usd):
-# legs on one never offset the other's. An OKX perp trade is hedged on Deribit (the execution
-# bot trades no OKX perp), so its margin is Deribit's.
+# legs on one never offset the other's. A perp trade is margined where it is traded: the
+# execution bot hedges OKX's options on OKX's ETH-USD-SWAP, at OKX_PERP_IM_PCT of the notional
+# (1 / the leverage set on OKX's account; 4%, as Deribit's, unless OKX_PERP_IM_PCT says otherwise).
 # OKX (its "Option Margin" help page, unified account outside portfolio margin, Aug 2026), per ETH:
 #   short option   max(0.10, 0.15 - OTM / F) x margin factor + mark, in ETH (x the index for USD),
 #                  OTM against the same-expiry forward F (here spot: the run has no forward)
@@ -149,6 +150,8 @@ DERIBIT_PERP_IM_PCT = 4.0
 # which the execution bot's own check (OKX's position builder) prices when the orders are created.
 MARGIN_VENUES = {DERIBIT: "Deribit", OKX: "OKX"}
 OKX_MARGIN_FACTOR = float(os.environ.get("OKX_OPTION_MARGIN_FACTOR") or 1.0)
+OKX_PERP_IM_PCT = float(os.environ.get("OKX_PERP_IM_PCT") or DERIBIT_PERP_IM_PCT)
+PERP_IM_PCT = {DERIBIT: DERIBIT_PERP_IM_PCT, OKX: OKX_PERP_IM_PCT}
 
 
 def exchange_fee_usd(leg, spot: float) -> float:
@@ -182,17 +185,15 @@ def okx_short_im_usd(opt: str, strike: float, spot: float, mark_usd: float,
 
 def margin_venue(counterparty: str, opt: str) -> str | None:
     """The exchange account a trade with ``counterparty`` is margined on, or None for a dealer:
-    its own, except a perp traded with OKX, which the bot hedges on Deribit."""
+    its own, perps included (the bot hedges each exchange's options on that exchange's perp)."""
     venue = str(counterparty or "").strip().lower()
-    if venue not in MARGIN_VENUES:
-        return None
-    return DERIBIT if opt == "F" else venue
+    return venue if venue in MARGIN_VENUES else None
 
 
 def margin_leg(venue: str, opt: str, strike: float, spot: float, price: float) -> dict:
     """A leg's margin per contract on ``venue``'s account (deribit_margin_used's im and premium)."""
     if opt == "F":
-        return {"perp": True, "im": DERIBIT_PERP_IM_PCT / 100.0 * price, "premium": 0.0}
+        return {"perp": True, "im": PERP_IM_PCT[venue] / 100.0 * price, "premium": 0.0}
     short = okx_short_im_usd if venue == OKX else deribit_short_im_usd
     return {"perp": False, "im": short(opt, float(strike), float(spot), price), "premium": price}
 
@@ -2155,8 +2156,8 @@ class OptimizerV3(BaseOptimizer):
                 name = MARGIN_VENUES[m["venue"]]
                 message += (
                     f" {name} margin may be too tight: ${m['limit_usd']:,.0f} of initial margin "
-                    f"for this run's {name} legs (short options at Deribit's standard margin, new longs' "
-                    f"premium, the perp at {DERIBIT_PERP_IM_PCT:g}%)."
+                    f"for this run's {name} legs (short options at {name}'s standard margin, new longs' "
+                    f"premium, the perp at {PERP_IM_PCT[m['venue']]:g}%)."
                 )
             if max_carry_usd is not None:
                 message += (
@@ -4040,7 +4041,7 @@ class OptimizerV3(BaseOptimizer):
                 net_no_box[inst] = net_no_box.get(inst, 0.0) + float(t["qty"])
         used = deribit_margin_used(final_legs, net_by_key)
         box_usd = used["total_usd"] - deribit_margin_used(final_legs, net_no_box)["total_usd"]
-        report = {"limit_usd": limit_usd, "perp_im_pct": DERIBIT_PERP_IM_PCT,
+        report = {"limit_usd": limit_usd, "perp_im_pct": PERP_IM_PCT[venue],
                   "margin_factor": OKX_MARGIN_FACTOR if venue == OKX else None,
                   **{k: round(v, 2) for k, v in used.items()},
                   # of which the box neutralizer's box at this exchange, which the LP does not see

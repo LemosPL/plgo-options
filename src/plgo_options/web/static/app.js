@@ -15334,7 +15334,7 @@ function optRenderDeribitMargin(data, spanId, key = "deribit_margin", venue = "D
     (m.box_usd ? `\nof which the box neutralizer's box $${optv2Fmt(m.box_usd, 0)} (not in the LP's limit)` : "") +
     (m.lp_usd != null ? `\nthe LP's own trades: $${optv2Fmt(m.lp_usd, 0)}` : "") +
     (m.margin_factor != null ? `\nOKX's formula at margin factor ${m.margin_factor} (its position tier: ` +
-      `OKX_OPTION_MARGIN_FACTOR); OKX perp trades are hedged on Deribit, so in Deribit's margin` : "");
+      `OKX_OPTION_MARGIN_FACTOR); OKX perp trades are hedged on OKX's own perp, so in OKX's margin` : "");
 }
 
 function optv4RenderCarryAndSurvival(data) {

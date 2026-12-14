@@ -101,10 +101,12 @@ def test_okx_short_margin_is_okxs_formula_at_its_margin_factor():
         (0.15 - 50 / 3100) * S + 80)                                                         # OTM against the forward
 
 
-def test_an_okx_perp_is_margined_on_deribit_where_the_bot_hedges_it():
+def test_an_okx_perp_is_margined_on_okx_where_the_bot_hedges_it(monkeypatch):
+    from plgo_options.optimization import optimizer_v3 as o3
     from plgo_options.optimization.optimizer_v3 import DERIBIT, OKX, OptimizerV3, margin_venue
-    assert margin_venue("OKX", "P") == OKX and margin_venue(" okx ", "F") == DERIBIT
+    assert margin_venue("OKX", "P") == OKX and margin_venue(" okx ", "F") == OKX
     assert margin_venue("Deribit", "F") == DERIBIT and margin_venue("Flowdesk", "C") is None
+    monkeypatch.setitem(o3.PERP_IM_PCT, OKX, 2.0)   # 50x on OKX's account (OKX_PERP_IM_PCT)
     opt = object.__new__(OptimizerV3)
     opt.asset, opt.asset_precision, opt.spot = "ETH", 0, 3000.0
     perp = Candidate(expiry_code="PERP", expiry_date="", dte=0, strike=3000.0, opt="F", counterparty="OKX",
@@ -112,16 +114,20 @@ def test_an_okx_perp_is_margined_on_deribit_where_the_bot_hedges_it():
     cands = [_put("OKX"), perp]
     okx, dbt = opt._deribit_margin_legs(cands, venue=OKX), opt._deribit_margin_legs(cands, venue=DERIBIT)
     put = opt._leg_instrument(cands[0])
-    assert list(okx) == [put] and list(dbt) == ["ETH-PERPETUAL"]
-    assert dbt["ETH-PERPETUAL"]["perp"] and dbt["ETH-PERPETUAL"]["members"] == [(1, 1.0)]
+    assert list(okx) == [put, "ETH-PERPETUAL"] and dbt == {}
+    assert okx["ETH-PERPETUAL"]["perp"] and okx["ETH-PERPETUAL"]["members"] == [(1, 1.0)]
     trades = [{"counterparty": "OKX", "opt": "F", "instrument": "ETH-PERPETUAL", "qty": -10.0, "bs_price_usd": 3000.0},
               {"counterparty": "OKX", "opt": "P", "strike": 2800.0, "instrument": put, "qty": -5.0,
-               "bs_price_usd": 60.0}]
+               "bs_price_usd": 60.0},
+              {"counterparty": "Deribit", "opt": "F", "instrument": "ETH-PERPETUAL", "qty": 4.0,
+               "bs_price_usd": 3000.0}]
     rep_okx, _ = opt._final_margin_report(OKX, 1e9, okx, trades, None, None)
     rep_dbt, _ = opt._final_margin_report(DERIBIT, 1e9, dbt, trades, None, None)
-    assert rep_okx["perp_usd"] == 0 and rep_okx["short_usd"] == pytest.approx(5 * okx_im(2800, 60.0))
+    assert rep_okx["perp_usd"] == pytest.approx(10 * 0.02 * 3000.0) and rep_okx["perp_im_pct"] == 2.0
+    assert rep_okx["short_usd"] == pytest.approx(5 * okx_im(2800, 60.0))
     assert rep_okx["margin_factor"] == 1.0 and rep_dbt["margin_factor"] is None
-    assert rep_dbt["perp_usd"] == pytest.approx(10 * 0.04 * 3000.0) and rep_dbt["short_usd"] == 0
+    assert rep_dbt["perp_usd"] == pytest.approx(4 * 0.04 * 3000.0) and rep_dbt["short_usd"] == 0
+    assert rep_dbt["perp_im_pct"] == 4.0
 
 
 def okx_im(strike, mark):
