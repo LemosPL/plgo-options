@@ -26,6 +26,11 @@ What OKX's API changes against Deribit:
     ``market`` goes out as an IOC limit at the worst price allowed by
     ``max_slippage_bps``, as on Deribit.
 
+The perp: ``ETH-PERPETUAL`` maps to OKX's ``ETH-USD-SWAP``, inverse and coin-margined like
+Deribit's, in USD as on Deribit: qty in USD (a contract is ctVal 10 USD, so whole tens), prices
+in USD, positions in USD. Only in net position mode (``posMode`` net_mode): in long/short mode an
+order would need a ``posSide`` the bot does not track, so it is refused.
+
 Margin and fees for the bot: ``margin_state``, ``order_margin`` and
 ``simulate_margin`` are what rails.margin_check calls on Deribit's connector,
 here in ETH from OKX's balance, max-size and position builder; ``taker_rate`` is
@@ -119,6 +124,8 @@ _PAGE = 100
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 _DERIBIT_NAME = re.compile(r"([A-Z]+)-(\d{1,2})([A-Z]{3})(\d{2})-([\d.]+)-([CP])")
 _OKX_NAME = re.compile(r"([A-Z]+)-USD-(\d{2})(\d{2})(\d{2})-([\d.]+)-([CP])")
+_SWAP_NAME = re.compile(r"([A-Z]+)-USD-SWAP")
+_PERP_NAME = re.compile(r"([A-Z]+)-PERPETUAL")
 
 
 class OKXError(ConnectorError):
@@ -131,9 +138,12 @@ class OKXError(ConnectorError):
 
 
 def to_okx(name: str) -> str:
-    """``ETH-25DEC26-1600-C`` -> ``ETH-USD-261225-1600-C``. An OKX name passes through."""
-    if _OKX_NAME.fullmatch(name):
+    """``ETH-25DEC26-1600-C`` -> ``ETH-USD-261225-1600-C``, ``ETH-PERPETUAL`` -> ``ETH-USD-SWAP``. An OKX
+    name passes through."""
+    if _OKX_NAME.fullmatch(name) or _SWAP_NAME.fullmatch(name):
         return name
+    if p := _PERP_NAME.fullmatch(name):
+        return f"{p.group(1)}-USD-SWAP"
     m = _DERIBIT_NAME.fullmatch(name)
     if m is None or m.group(3) not in _MONTHS:
         raise ConnectorError(f"{name}: not an option name this connector can map to OKX")
@@ -142,7 +152,10 @@ def to_okx(name: str) -> str:
 
 
 def from_okx(inst_id: str) -> str:
-    """``ETH-USD-261225-1600-C`` -> ``ETH-25DEC26-1600-C``; anything else is returned unchanged."""
+    """``ETH-USD-261225-1600-C`` -> ``ETH-25DEC26-1600-C``, ``ETH-USD-SWAP`` -> ``ETH-PERPETUAL``; anything
+    else is returned unchanged."""
+    if p := _SWAP_NAME.fullmatch(inst_id):
+        return f"{p.group(1)}-PERPETUAL"
     m = _OKX_NAME.fullmatch(inst_id)
     if m is None:
         return inst_id
@@ -290,14 +303,17 @@ class OKXConnector:
         bid = (book.get("bids") or [[None, None]])[0]
         ask = (book.get("asks") or [[None, None]])[0]
         marks = await self._request("GET", "/api/v5/public/mark-price",
-                                    params={"instType": "OPTION", "instId": inst_id}, private=False)
+                                    params={"instType": _inst_type(inst_id), "instId": inst_id}, private=False)
         return BookTop(instrument=instrument, best_bid=_num(bid[0]), best_ask=_num(ask[0]),
                        bid_size=_eth(bid[1], ct), ask_size=_eth(ask[1], ct),
                        mark=_num(marks[0].get("markPx")) if marks else None,
                        ts=float(book.get("ts") or 0) / 1000)
 
     async def positions(self) -> list[Position]:
-        rows = await self._request("GET", "/api/v5/account/positions", params={"instType": "OPTION"})
+        swap = to_okx(f"{self.currency}-PERPETUAL")   # the perp the bot trades; other swaps are not its
+        rows = (await self._request("GET", "/api/v5/account/positions", params={"instType": "OPTION"})
+                + [r for r in await self._request("GET", "/api/v5/account/positions", params={"instType": "SWAP"})
+                   if r.get("instId") == swap])
         out = []
         for r in rows:
             contracts = _num(r.get("pos"))
@@ -396,11 +412,12 @@ class OKXConnector:
                 "initial_margin": imr / S, "equity": equity / S}
 
     async def order_margin(self, instrument: str, side: str, amount: float, price: float) -> float:
-        """The initial margin (ETH) of opening ``amount`` ETH of ``instrument`` at ``price`` (ETH). A buy pays its
-        premium. A sell's margin is read off GET /api/v5/account/max-size: what the account has available
-        over the most contracts it could sell to open, a long we hold (which a sell closes first) taken out;
-        inf when it can sell none."""
-        if side == "buy":
+        """The initial margin (ETH) of opening ``amount`` of ``instrument`` at ``price`` (an option: ETH at ETH; the
+        perp: USD at USD). An option bought pays its premium. A sell, or the perp either way, is read off GET
+        /api/v5/account/max-size: what the account has available over the most it could open that way, a
+        position we hold the other way (which the order closes first) taken out; inf when it can open none."""
+        perp = bool(_PERP_NAME.fullmatch(instrument))
+        if side == "buy" and not perp:
             return amount * price
         meta = await self._instrument(instrument)
         if meta is None:
@@ -408,9 +425,10 @@ class OKXConnector:
         ct = _contract_eth(meta)
         rows = await self._request("GET", "/api/v5/account/max-size",
                                    params={"instId": to_okx(instrument), "tdMode": "cross", "px": _fmt(price)})
-        max_sell = (_num(rows[0].get("maxSell")) if rows else None) or 0.0
+        most = (_num(rows[0].get("maxBuy" if side == "buy" else "maxSell")) if rows else None) or 0.0
         held = sum(p.size for p in await self.positions() if p.instrument == instrument)
-        opening = max_sell - max(held, 0.0) / ct
+        against = max(-held, 0.0) if side == "buy" else max(held, 0.0)
+        opening = most - against / ct
         if opening <= 0:
             return math.inf
         return amount * (await self.margin_state())["available_funds"] / (opening * ct)
@@ -442,9 +460,13 @@ class OKXConnector:
 
     async def _place(self, intent: OrderIntent, meta: dict[str, Any]) -> OrderState:
         contracts = _contracts(intent.qty, meta)
+        unit = "USD" if meta.get("instType") == "SWAP" else "ETH"
         if contracts is None:
-            return self._reject(intent, f"qty {intent.qty} ETH is not a whole number of "
-                                        f"{_contract_eth(meta) * float(meta['lotSz'])} ETH lots")
+            return self._reject(intent, f"qty {intent.qty:g} {unit} is not a whole number of "
+                                        f"{_contract_eth(meta) * float(meta['lotSz']):g} {unit} lots")
+        if meta.get("instType") == "SWAP" and (await self._check_config()).get("posMode") != "net_mode":
+            return self._reject(intent, "the OKX account is in long/short position mode: set it to net mode "
+                                        "(Settings > Position mode) to trade the perp")
         price = intent.limit_price
         if intent.order_type == "market":
             book = await self.book(intent.instrument)
@@ -580,7 +602,7 @@ class OKXConnector:
         out: dict[str, dict[str, Any]] = {}
         after: str | None = None
         while True:
-            params = {"instType": "OPTION", "instId": inst_id, "ordId": ord_id, "limit": str(_PAGE)}
+            params = {"instType": _inst_type(inst_id), "instId": inst_id, "ordId": ord_id, "limit": str(_PAGE)}
             if after:
                 params["after"] = after
             page = await self._request("GET", path, params=params)
@@ -603,10 +625,10 @@ class OKXConnector:
         """OKX's instrument record (lotSz, tickSz, ctVal, ctMult), or None if it is not listed."""
         inst_id = to_okx(name)
         if inst_id not in self._instruments:
-            m = _OKX_NAME.fullmatch(inst_id)
+            family = f"{inst_id.split('-')[0]}-USD"
             try:
                 rows = await self._request("GET", "/api/v5/public/instruments", private=False,
-                                           params={"instType": "OPTION", "instFamily": f"{m.group(1)}-USD",
+                                           params={"instType": _inst_type(inst_id), "instFamily": family,
                                                    "instId": inst_id})
             except OKXError as exc:
                 if exc.code != _NO_INSTRUMENT:
@@ -735,7 +757,12 @@ def _num(value: Any) -> float | None:
         return None
 
 
+def _inst_type(inst_id: str) -> str:
+    return "SWAP" if _SWAP_NAME.fullmatch(inst_id) else "OPTION"
+
+
 def _contract_eth(meta: dict[str, Any]) -> float:
+    """One contract in the connector's units: ETH for an option (0.1), USD for the perp (10)."""
     return float(meta["ctVal"]) * float(meta["ctMult"])
 
 

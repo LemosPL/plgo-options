@@ -28,24 +28,25 @@ async def _off():
     return False
 
 
-def test_legs_by_venue_and_okx_perp_hedged_on_deribit():
+def test_legs_by_venue_and_each_venues_perp_on_its_own_exchange():
     from plgo_options.execution.from_optimizer import deribit_legs, exchange_legs
     trades = [
         {"counterparty": "Deribit", "opt": "C", "strike": 2400, "expiry": "2026-12-25", "qty": 100, "side": "Buy"},
         {"counterparty": "OKX", "opt": "C", "strike": 2400, "expiry": "2026-12-25", "qty": 60, "side": "Buy"},
         {"counterparty": "OKX", "opt": "P", "strike": 2000, "expiry": "2026-12-25", "qty": 40, "side": "Sell"},
         {"counterparty": "OKX", "opt": "F", "strike": 1443.58, "qty": 10, "side": "Sell"},
+        {"counterparty": "Deribit", "opt": "F", "strike": 1443.58, "qty": 4, "side": "Buy"},
         {"counterparty": "Flowdesk", "opt": "C", "strike": 3000, "expiry": "2026-12-25", "qty": 5, "side": "Buy"},
     ]
     legs, skipped = exchange_legs(trades)
     assert [(x["venue"], x["instrument"], x["side"], x["qty"]) for x in legs] == [
         ("deribit", NAME, "buy", 100), ("okx", NAME, "buy", 60), ("okx", "ETH-25DEC26-2000-P", "sell", 40),
-        ("deribit", "ETH-PERPETUAL", "sell", 10)]
-    assert legs[-1]["kind"] == "perp" and legs[-1]["sources"][0].endswith("(hedged on Deribit)")
+        ("okx", "ETH-PERPETUAL", "sell", 10), ("deribit", "ETH-PERPETUAL", "buy", 4)]
+    assert legs[-1]["kind"] == legs[-2]["kind"] == "perp"   # OKX's perp is OKX's ETH-USD-SWAP (okx.to_okx)
     assert [s["reason"] for s in skipped] == ["booked with Flowdesk, not Deribit or OKX"]
     only, sk = deribit_legs(trades)                              # the Block RFQ's view: Deribit alone, as before
-    assert [x["instrument"] for x in only] == [NAME] and all("venue" not in x for x in only)
-    assert sum("not Deribit" in s["reason"] for s in sk) == 4
+    assert [x["instrument"] for x in only] == [NAME, "ETH-PERPETUAL"] and all("venue" not in x for x in only)
+    assert sum("not Deribit" in s["reason"] for s in sk) == 4   # the OKX perp too: the Block RFQ is Deribit's
 
 
 def test_review_prices_an_okx_leg_on_okx_book_against_deribits_spline(monkeypatch):
@@ -215,8 +216,6 @@ def test_routes_check_okx_orders_and_margin_them_on_the_okx_account(tmp_path, mo
             await routes.create(mk(leftover_rfq=True), req)
         with pytest.raises(HTTPException, match="not listed on OKX"):
             await routes.create(mk(instrument="ETH-25DEC26-2450-C"), req)
-        with pytest.raises(HTTPException, match="perp hedge trades on Deribit"):
-            await routes.create(mk(instrument="ETH-PERPETUAL"), req)
         made = await routes.create(mk(), req)                       # 10 x 0.03 = 0.3 ETH of 1.8 usable
         assert made["order"]["venue"] == "okx" and made["order"]["mode"] == "testnet"
         with pytest.raises(HTTPException, match=r"not enough margin on OKX demo.*1 open testnet order"):
@@ -360,4 +359,92 @@ def test_okx_orders_take_tenths_of_an_eth_on_the_page_and_in_the_bot(tmp_path, m
         assert out["orders"] == [{"id": oid, "action": "take", "qty": 2.5, "cost": pytest.approx(out["orders"][0]["cost"])}]
         d = await store.order_detail(oid)
         assert [f["qty"] for f in d["fills"]] == [2.5] and d["order"]["status"] == "filled"
+    run(body)
+
+
+OKX_PERP = {"best_bid_price": 2299.9, "best_ask_price": 2300.1, "best_bid_amount": 1e6, "best_ask_amount": 1e6,
+            "mark_price": 2300.0, "index_price": 2290.0, "venue": "okx"}
+
+
+def test_a_batch_hedges_each_venues_options_on_that_venues_perp(tmp_path, monkeypatch):
+    run = _db(tmp_path, "okx_perp_batch.db")
+
+    async def listed(_):
+        return {NAME}
+    monkeypatch.setattr(routes.okx_market, "listed", listed)
+
+    async def dlisted(name):
+        return name == NAME
+    monkeypatch.setattr(routes, "_listed", dlisted)
+    req = Request({"type": "http", "headers": [], "session": {}})
+    mk = lambda inst, side, qty, venue: routes.OrderCreate(instrument=inst, side=side, qty=qty, hours=2,  # noqa: E731
+                                                           venue=venue)
+
+    async def body():
+        r = await routes.create_batch(routes.Batch(orders=[
+            mk("ETH-PERPETUAL", "sell", 6, "okx"), mk(NAME, "buy", 20, "okx"),
+            mk("ETH-PERPETUAL", "sell", 9, "deribit"), mk(NAME, "buy", 30, "deribit")]), req)
+        assert r["refused"] == [] and len(r["created"]) == 4
+        rows = {x["id"]: x for x in await store.list_orders()}
+        opt = {rows[i]["venue"]: i for i in r["created"] if rows[i]["instrument"] == NAME}
+        for i in r["created"]:
+            if rows[i]["instrument"] == "ETH-PERPETUAL":   # each perp keeps pace with its own venue's options
+                assert rows[i]["hedge_of"] == f"[{opt[rows[i]['venue']]}]"
+        assert sorted((rows[i]["venue"], rows[i]["qty"]) for i in r["created"] if rows[i]["instrument"] == "ETH-PERPETUAL") \
+            == [("deribit", 9), ("okx", 6)]
+    run(body)
+
+
+def test_an_okx_perp_hedge_trades_okx_swap_in_tens_of_usd_on_okx_demo(tmp_path, monkeypatch):
+    run = _db(tmp_path, "okx_perp.db")
+    okx = _FakeVenue()
+    okx.fill = 23000.0                                                 # USD, as the connector sizes the perp
+    monkeypatch.setattr(bot, "okx_demo_connector", lambda: okx)
+
+    def deribit():
+        raise AssertionError("an OKX perp never goes to Deribit")
+    monkeypatch.setitem(bot.CONNECTORS, "testnet", deribit)
+    seen = []
+
+    async def okx_perp():
+        seen.append("okx")
+        return OKX_PERP
+    monkeypatch.setattr(bot, "OKX_PERP_FN", okx_perp)
+
+    async def deribit_perp():
+        raise AssertionError("an OKX perp is priced off OKX's book")
+
+    async def books(expiries, instruments):
+        raise AssertionError("no option to price")
+
+    from plgo_options.execution.models import Position
+
+    async def positions():
+        return [Position("ETH-PERPETUAL", okx.pos, 0.0)] if okx.pos else []
+    okx.positions = positions
+    orig = okx.submit
+
+    async def submit(intent):
+        st = await orig(intent)
+        st.fills = [type(x)(**{**x.__dict__, "price": 2300.1}) for x in st.fills]
+        return st
+    okx.submit = submit
+
+    async def body():
+        oid = await store.create_order("ETH-PERPETUAL", "buy", 10.004, NOW + 2 * H, 0, 0, 0, 10.004, mode="testnet",
+                                       now=NOW, hedge_of=[], venue="okx")
+        out = await bot.run_tick(NOW + 60, books, _off, deribit_perp)
+        assert out["orders"][0]["action"] == "take" and seen == ["okx"]
+        (i,) = okx.sent
+        assert i.instrument == "ETH-PERPETUAL" and i.qty == 23000      # 10.004 ETH x $2,300 = $23,009: whole tens
+        o = await store.get_order(oid)
+        assert o["filled"] == pytest.approx(23000 / 2300.1)
+        okx.hide = True                                                # a fill the OKX account never shows
+        await store.set_status(oid, "working")
+        oid2 = await store.create_order("ETH-PERPETUAL", "buy", 5, NOW + 2 * H, 0, 0, 0, 5, mode="testnet",
+                                        now=NOW, hedge_of=[], venue="okx")
+        await bot.run_tick(NOW + 120, books, _off, deribit_perp)
+        halts = await store.halts()
+        assert "okx_testnet" in halts and "testnet" not in halts       # OKX's account halts, Deribit's trades on
+        assert oid2
     run(body)

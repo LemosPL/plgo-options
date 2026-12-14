@@ -10,9 +10,10 @@ what will not be executed and why.
 tagged with its ``venue``, netted per venue (a Deribit and an OKX trade on one strike are two
 legs). OKX legs keep Deribit's names; the bot maps them (okx.py).
 
-The solution's perp trades with Deribit, and with OKX (hedged on Deribit: the bot trades no OKX
-perp), net into one ETH-PERPETUAL leg (qty in ETH, kind "perp"), which
-the bot works alongside the options, keeping pace with their fills (perp.py).
+The solution's perp trades net into one ETH-PERPETUAL leg per exchange (qty in ETH, kind "perp",
+its ``venue``): Deribit's perp, or OKX's ETH-USD-SWAP for the trades booked with OKX (the optimizer's
+delta rehedge books a perp per counterparty), which the bot works alongside that exchange's options,
+keeping pace with their fills (perp.py).
 
 ``preview`` adds what the bot would see right now: whether the instrument is
 listed, the spline's fair value (every strike in the fit), the best cost at the touch
@@ -72,12 +73,12 @@ def deribit_legs(trades: list[dict], asset: str = "ETH") -> tuple[list[dict], li
 def exchange_legs(trades: list[dict], asset: str = "ETH",
                   venues: tuple[str, ...] = tuple(VENUES)) -> tuple[list[dict], list[dict]]:
     """deribit_legs for each of ``venues``: every option leg also has ``venue``, and is rounded to the
-    nearest whole contract of its venue (threshold.venue_step: 1 ETH on Deribit, 0.1 ETH on OKX). A perp
-    trade with any of them is hedged on Deribit."""
+    nearest whole contract of its venue (threshold.venue_step: 1 ETH on Deribit, 0.1 ETH on OKX). Perp
+    trades net into one perp leg per venue, hedged on that venue's own perp."""
     allowed = " or ".join(VENUES[v] for v in venues)
     net: dict[tuple[str, str], dict] = {}
     skipped = []
-    hedge: dict | None = None
+    hedges: dict[str, dict] = {}
     for t in trades:
         label = f"{t.get('side', '')} {abs(float(t.get('qty') or 0)):g} {t.get('opt', '')} {t.get('strike', '')} " \
                 f"{expiry_code(t) or t.get('expiry', '')} @ {t.get('counterparty') or '—'}".strip()
@@ -96,9 +97,9 @@ def exchange_legs(trades: list[dict], asset: str = "ETH",
                 continue
             qty = float(t.get("qty") or 0)
             side = str(t.get("side") or "").lower()
-            hedge = hedge or {"instrument": f"{asset}-PERPETUAL", "signed": 0.0, "sources": []}
+            hedge = hedges.setdefault(venue, {"instrument": f"{asset}-PERPETUAL", "signed": 0.0, "sources": []})
             hedge["signed"] += abs(qty) * (-1 if side.startswith("s") or (not side and qty < 0) else 1)
-            hedge["sources"].append(label + (" (hedged on Deribit)" if venue != "deribit" else ""))
+            hedge["sources"].append(label)
             continue
         code = expiry_code(t)
         strike = float(t.get("strike") or 0)
@@ -124,13 +125,13 @@ def exchange_legs(trades: list[dict], asset: str = "ETH",
             continue
         legs.append({"instrument": leg["instrument"], "venue": leg["venue"],
                      "side": "buy" if leg["signed"] > 0 else "sell", "qty": q, "sources": leg["sources"]})
-    if hedge:
+    for venue, hedge in hedges.items():
         q = round(abs(hedge["signed"]), 2)
         if q < 0.01:
-            skipped.append({"trade": " + ".join(hedge["sources"]), "reason": "the perp trades net to zero"})
+            skipped.append({"trade": " + ".join(hedge["sources"]), "reason": f"the {VENUES[venue]} perp trades net to zero"})
         else:
             legs.append({"instrument": hedge["instrument"], "side": "buy" if hedge["signed"] > 0 else "sell", "qty": q,
-                         "sources": hedge["sources"], "kind": "perp", "venue": "deribit"})
+                         "sources": hedge["sources"], "kind": "perp", "venue": venue})
     return legs, skipped
 
 
@@ -143,7 +144,8 @@ async def _listed(asset: str) -> set[str]:
 
 async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5, hours: float = 12.0,
                   listed_fn=_listed, books_fn=None, perp_fn=None,
-                  okx_listed_fn=okx_market.listed, okx_books_fn=okx_market.books) -> dict[str, Any]:
+                  okx_listed_fn=okx_market.listed, okx_books_fn=okx_market.books,
+                  okx_perp_fn=okx_market.perp_book) -> dict[str, Any]:
     """exchange_legs plus, per leg, what the bot would see now. The books are read as the bot reads
     them (``preview_books``): one book summary for the smile, the legs' own books for their sizes. An
     OKX leg is priced as the bot prices it: Deribit's spline and index, OKX's book."""
@@ -183,7 +185,8 @@ async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5,
         if leg["instrument"].split("-")[1] in {w["expiry"] for w in warnings}:
             leg["note"] = "spline off its quotes: the bot waits" + (f"; {leg['note']}" if leg.get("note") else "")
     for h in hedges:
-        h.update(await _perp_now(h, perp_fn, bool(ok)))
+        h.update(await _perp_now(h, okx_perp_fn if h["venue"] == "okx" else perp_fn,
+                                 any(x["venue"] == h["venue"] for x in ok)))
     if w := delta_warning(ok, hedges):
         warnings.append(w)
     return {"legs": ok + hedges, "skipped": skipped, "asof": now, "warnings": warnings}
@@ -225,8 +228,9 @@ def delta_warning(options: list[dict], hedges: list[dict]) -> dict | None:
 
 async def _perp_now(leg: dict, perp_fn, with_options: bool) -> dict:
     """The perp leg as the bot would see it now: mid, the touch's cost and size, in USD."""
-    pace = ("keeps pace with the option orders' fills" if with_options
-            else "no option order with it: sent all at once")
+    where = "OKX's ETH-USD-SWAP" if leg.get("venue") == "okx" else "Deribit's perp"
+    pace = (f"on {where}, keeps pace with its exchange's option orders' fills" if with_options
+            else f"on {where}, no option order with it: sent all at once")
     try:
         b = await perp_fn()
     except (httpx.HTTPError, KeyError):

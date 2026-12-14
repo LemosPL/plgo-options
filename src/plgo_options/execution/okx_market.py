@@ -68,3 +68,24 @@ async def books(instruments: list[str], asset: str = "ETH", ct: float = 0.1) -> 
                      "best_ask_price": asks[0][0] if asks else None, "best_ask_amount": asks[0][1] if asks else None,
                      "mark_price": mark.get(name), "timestamp": int(b.get("ts") or 0), "venue": "okx"}
     return out
+
+
+SWAP_CONTRACT_USD = 10.0  # ETH-USD-SWAP: ctVal 10 USD
+
+
+async def perp_book(asset: str = "ETH") -> dict[str, Any]:
+    """OKX's coin-margined perp (ETH-USD-SWAP) top of book as perp.production_book gives Deribit's: prices
+    in USD, amounts in USD, mark_price and index_price."""
+    inst = to_okx(f"{asset}-PERPETUAL")
+    async with httpx.AsyncClient(timeout=10) as c:
+        book, mark, index = await asyncio.gather(
+            _get(c, "/api/v5/market/books", instId=inst, sz="1"),
+            _get(c, "/api/v5/public/mark-price", instType="SWAP", instId=inst),
+            _get(c, "/api/v5/market/index-tickers", instId=f"{asset}-USD"))
+    b = book[0] if book else {}
+    bid = _levels(b.get("bids") or [], SWAP_CONTRACT_USD)[:1] or [[None, None]]
+    ask = _levels(b.get("asks") or [], SWAP_CONTRACT_USD)[:1] or [[None, None]]
+    num = lambda rows, k: float(rows[0][k]) if rows and rows[0].get(k) else None  # noqa: E731
+    return {"instrument_name": f"{asset}-PERPETUAL", "best_bid_price": bid[0][0], "best_bid_amount": bid[0][1],
+            "best_ask_price": ask[0][0], "best_ask_amount": ask[0][1], "mark_price": num(mark, "markPx"),
+            "index_price": num(index, "idxPx"), "timestamp": int(b.get("ts") or 0), "venue": "okx"}

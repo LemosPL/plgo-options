@@ -92,6 +92,7 @@ BooksFn = Callable[[list[str], list[str]], Awaitable[dict[str, list[dict]]]]
 # okx_books_fn(instruments) -> {instrument: book}: OKX's books in Deribit's shape (okx_market.books)
 OkxBooksFn = Callable[[list[str]], Awaitable[dict[str, dict]]]
 VENUE_NAMES = {"deribit": "Deribit", "okx": "OKX"}
+OKX_PERP_FN: perp.PerpFn = okx_market.perp_book   # OKX's ETH-USD-SWAP book, for its perp hedges
 
 
 def connector_for(o: ThresholdOrder) -> Any:
@@ -387,7 +388,8 @@ async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bo
     finally:  # the hedges after the options, so they see this pass's fills
         for o in hedges:
             try:
-                r = await perp.work(o, now, record, perp_fn, CONNECTORS, _tick, _blocking)
+                r = await perp.work(o, now, record, {"deribit": perp_fn, "okx": OKX_PERP_FN}, connector_for,
+                                    _tick, _blocking)
             except Exception as ex:
                 await store.add_tick(o.id, now, "error", detail=f"{type(ex).__name__}: {ex}")
                 r = {"id": o.id, "action": "error", "detail": str(ex)}

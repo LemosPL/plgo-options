@@ -73,7 +73,8 @@ class OrderCreate(BaseModel):
     leftover_rfq: bool = Field(False, description="at the deadline, send the remainder as a Block RFQ the bot "
                                                  "accepts within the hard limit (testnet)")
     venue: Literal["deribit", "okx"] = Field("deribit", description="the exchange an option order trades on; "
-                                             "OKX: paper or testnet (OKX demo trading) only; the perp is Deribit's")
+                                             "OKX: paper or testnet (OKX demo trading) only; its perp is "
+                                             "OKX's ETH-USD-SWAP")
 
 
 async def _listed(instrument: str) -> bool:
@@ -155,8 +156,6 @@ async def _okx_listed(instrument: str) -> bool:
 async def _check(req: OrderCreate, now: float) -> str | None:
     """Why the order cannot be created, or None."""
     if req.venue == "okx":
-        if req.instrument == perp.INSTRUMENT:
-            return "the perp hedge trades on Deribit: send it with venue deribit"
         if req.mode == "live":
             return "OKX production is not enabled: OKX orders run in paper or testnet (OKX demo trading)"
         if req.mode == "testnet" and not okx_demo_configured():
@@ -192,7 +191,8 @@ async def _check(req: OrderCreate, now: float) -> str | None:
 async def _create(req: OrderCreate, by: str, now: float, hedge_of: list[int] | None = None) -> int:
     if req.instrument == perp.INSTRUMENT:  # keeps pace with its options, a little past their deadline (perp.py)
         return await store.create_order(req.instrument, req.side, req.qty, now + req.hours * 3600 + perp.GRACE,
-                                        0, 0, 0, req.qty, req.mode, by, req.note, now, hedge_of=hedge_of or [])
+                                        0, 0, 0, req.qty, req.mode, by, req.note, now, hedge_of=hedge_of or [],
+                                        venue=req.venue)
     return await store.create_order(req.instrument, req.side, req.qty, now + req.hours * 3600, req.start_vp,
                                     req.end_vp, req.hard_vp, req.cap, req.mode, by, req.note, now,
                                     leftover_rfq=req.leftover_rfq, venue=req.venue)
@@ -248,7 +248,7 @@ class Batch(BaseModel):
 @router.post("/orders/batch")
 async def create_batch(req: Batch, request: Request):
     """Every valid order is created; the others come back with their reason. A perp hedge in the batch
-    is created last, keeping pace with the option orders created with it (perp.py). A testnet or live
+    is created last, keeping pace with the option orders created with it on its venue (perp.py). A testnet or live
     batch the account cannot margin is created not at all (rails.margin_check): ``error`` says why. Option
     legs refused take their delta out of the perp hedge (_resize_hedge): ``hedge`` says how."""
     now, by = time.time(), (current_user(request) or {}).get("email", "")
@@ -266,9 +266,13 @@ async def create_batch(req: Batch, request: Request):
         return {"created": [], "refused": refused, "error": err, "margin": err}
     valid, hedge = await _resize_hedge(req.orders, valid)
     if hedge.get("refused"):
-        refused.append(hedge.pop("refused"))
-    for o in valid:
-        created.append(await _create(o, by, now, hedge_of=list(created)))
+        gone = hedge.pop("refused")
+        refused += gone if isinstance(gone, list) else [gone]
+    venue_of: dict[int, str] = {}
+    for o in valid:   # the options first (sorted above), then each venue's perp with that venue's options
+        oid = await _create(o, by, now, hedge_of=[i for i in created if venue_of[i] == o.venue])
+        venue_of[oid] = o.venue
+        created.append(oid)
     return {"created": created, "refused": refused} | ({"hedge": hedge} if hedge else {})
 
 
@@ -288,9 +292,19 @@ async def _resize_hedge(asked: list[OrderCreate], valid: list[OrderCreate]) -> t
     under HEDGE_MIN ETH is dropped; one that crosses zero changes side."""
     hedges = [o for o in valid if o.instrument == perp.INSTRUMENT]
     gone = [o for o in asked if o.instrument != perp.INSTRUMENT and o not in valid]
-    if len(hedges) != 1 or not gone:
-        return valid, {}
-    h = hedges[0]
+    out, notes = valid, []
+    for h in hedges:   # each venue's perp hedges that venue's options only
+        mine = [o for o in gone if o.venue == h.venue]
+        if mine:
+            out, note = await _resize_one(out, h, mine)
+            notes.append(note)
+    if len(notes) < 2:
+        return out, (notes[0] if notes else {})
+    return out, {"note": "; ".join(n.get("note") or n["refused"]["reason"] for n in notes),
+                 "refused": [n["refused"] for n in notes if "refused" in n]}
+
+
+async def _resize_one(valid: list[OrderCreate], h: OrderCreate, gone: list[OrderCreate]) -> tuple[list[OrderCreate], dict]:
     deltas = {o.instrument: await _delta(o.instrument) for o in gone}
     if missing := [i for i, d in deltas.items() if d is None]:
         return valid, {"note": f"perp hedge left at {h.side} {h.qty:g}: no delta for {', '.join(missing)}, "

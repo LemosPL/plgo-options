@@ -28,6 +28,9 @@ NAME = "ETH-25DEC26-1600-C"
 INST = "ETH-USD-261225-1600-C"
 KEY, SECRET, PASS = "k", "s3cret", "pp"
 META = {"instId": INST, "ctVal": "1", "ctMult": "0.1", "lotSz": "1", "minSz": "1", "tickSz": "0.0001"}
+SWAP = "ETH-USD-SWAP"   # OKX's coin-margined perp, as public/instruments gives it (checked 14 Dec 2026)
+SWAP_META = {"instId": SWAP, "instType": "SWAP", "ctVal": "10", "ctMult": "1", "ctValCcy": "USD", "lotSz": "1",
+             "minSz": "1", "tickSz": "0.01"}
 
 
 class FakeOKX:
@@ -45,6 +48,8 @@ class FakeOKX:
         self.acct_lv = "2"
         self.max_sell = "100"  # contracts
         self.pos = "-25"  # contracts held in INST
+        self.swap_pos: str | None = None  # contracts of 10 USD held in the perp
+        self.pos_mode = "net_mode"
 
     def clock(self) -> float:
         return self.now
@@ -93,6 +98,9 @@ class FakeOKX:
         return self._ok("0", [{"ts": str(int(self.now * 1000))}])
 
     def public_instruments(self, _r, params, _b):
+        if params["instId"] == SWAP:
+            assert params["instType"] == "SWAP" and params["instFamily"] == "ETH-USD"
+            return self._ok("0", [SWAP_META])
         if params["instId"] != INST:
             return self._ok("51001", [], "Instrument ID doesn't exist.")
         return self._ok("0", [META])
@@ -108,7 +116,7 @@ class FakeOKX:
     # -- private ------------------------------------------------------------------
 
     def account_config(self, *_):
-        return self._ok("0", [{"perm": self.perm, "acctLv": self.acct_lv, "posMode": "net_mode"}])
+        return self._ok("0", [{"perm": self.perm, "acctLv": self.acct_lv, "posMode": self.pos_mode}])
 
     def account_balance(self, *_):
         if self.acct_lv != "2":   # multi-currency / portfolio margin: margins at account level, USD
@@ -117,7 +125,10 @@ class FakeOKX:
         return self._ok("0", [{"totalEq": "5000", "imr": "", "mmr": "", "details": [
             {"ccy": "ETH", "eq": "3.5", "imr": "0.4", "mmr": "0.3", "availEq": "3.1"}]}])
 
-    def account_positions(self, *_):
+    def account_positions(self, _r, params, _b):
+        if params.get("instType") == "SWAP":   # OKX's perp, in 10 USD contracts; another swap is left out
+            return self._ok("0", [{"instId": "ETH-USD-SWAP", "pos": self.swap_pos, "avgPx": "2300"},
+                                  {"instId": "ETH-USDT-SWAP", "pos": "7", "avgPx": "2300"}] if self.swap_pos else [])
         return self._ok("0", [{"instId": INST, "pos": self.pos, "avgPx": "0.03", "deltaBS": "-0.8"},
                               {"instId": INST, "pos": "0", "avgPx": "", "deltaBS": ""}])
 
@@ -127,7 +138,9 @@ class FakeOKX:
                                "feeGroup": [{"taker": "-0.0003", "maker": "-0.0002", "groupId": "1"}]}])
 
     def account_max_size(self, _r, params, _b):
-        assert params["instId"] == INST and params["tdMode"] == "cross" and float(params["px"]) > 0
+        assert params["instId"] in (INST, SWAP) and params["tdMode"] == "cross" and float(params["px"]) > 0
+        if params["instId"] == SWAP:   # contracts of 10 USD
+            return self._ok("0", [{"instId": SWAP, "ccy": "ETH", "maxBuy": "3100", "maxSell": "1000"}])
         return self._ok("0", [{"instId": INST, "ccy": "ETH", "maxBuy": "500", "maxSell": self.max_sell}])
 
     def account_position_builder(self, _r, _p, body):
@@ -225,8 +238,9 @@ def test_names_round_trip():
     assert to_okx(NAME) == INST and from_okx(INST) == NAME
     assert to_okx("ETH-5JAN27-1600-P") == "ETH-USD-270105-1600-P"
     assert from_okx("ETH-USD-270105-1600-P") == "ETH-5JAN27-1600-P"
+    assert to_okx("ETH-PERPETUAL") == "ETH-USD-SWAP" and from_okx("ETH-USD-SWAP") == "ETH-PERPETUAL"
     with pytest.raises(ConnectorError):
-        to_okx("ETH-PERPETUAL")
+        to_okx("ETH-25DEC26-FUT")
 
 
 def test_client_order_id_fits_okx():
@@ -422,3 +436,34 @@ def test_rails_margin_check_on_okx(fake, monkeypatch):
     gone = asyncio.run(rails.margin_check("testnet", [{"instrument": "ETH-25DEC26-9999-C", "side": "buy",
                                                        "qty": 1.0}], [], conn=c))
     assert gone["ok"] and gone["unlisted"] == ["ETH-25DEC26-9999-C"]
+
+
+def test_the_perp_is_okxs_swap_in_usd_as_on_deribit(fake):
+    """ETH-PERPETUAL is OKX's ETH-USD-SWAP: qty, positions and margin in USD, its 10 USD contracts whole."""
+    fake.bid, fake.ask = (2299.9, 500.0), (2300.1, 500.0)                # USD, contracts of 10 USD
+    fake.swap_pos = "-30"
+    c = connector(fake)
+    perp = lambda iid, qty, **kw: intent(iid, instrument="ETH-PERPETUAL", qty=qty, order_type="market",  # noqa: E731
+                                         limit_price=None, max_slippage_bps=10, **kw)
+
+    async def body():
+        book = await c.book("ETH-PERPETUAL")
+        assert book.best_ask == 2300.1 and book.ask_size == 5000.0         # 500 contracts = $5,000
+        pos = await c.positions()
+        assert [(p.instrument, p.size) for p in pos] == [(NAME, pytest.approx(-2.5)), ("ETH-PERPETUAL", -300.0)]
+        odd = await c.submit(perp("p1", 23009.0))
+        assert odd.status is OrderStatus.REJECTED and "whole number of 10 USD lots" in odd.reject_reason
+        st = await c.submit(perp("p2", 2300.0))
+        sent = placements(fake)[-1]
+        assert sent["instId"] == SWAP and sent["sz"] == "230" and sent["ordType"] == "ioc"
+        assert st.status is OrderStatus.FILLED and st.fills[0].qty == 2300.0 and st.fills[0].price == 2300.1
+        # 3.1 ETH available over the 3,100 contracts ($31,000) it could buy, less the $300 short a buy closes first
+        assert await c.order_margin("ETH-PERPETUAL", "buy", 1000.0, 2300.0) == pytest.approx(1000 * 3.1 / 30700)
+        assert await c.order_margin(NAME, "buy", 2.0, 0.03) == pytest.approx(0.06)   # an option: its premium
+        fake.pos_mode = "long_short_mode"
+        c2 = connector(fake)
+        ls = await c2.submit(perp("p3", 2300.0))
+        assert ls.status is OrderStatus.REJECTED and "net mode" in ls.reject_reason
+        await c2.close()
+        await c.close()
+    asyncio.run(body())
