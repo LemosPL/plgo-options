@@ -31,14 +31,15 @@ from typing import Any
 
 from plgo_options import config
 
-from . import store
+from . import okx, store
 from .deribit import ConnectorError, DeribitError, deribit_keys, get_connector, testnet_connector
 from .threshold import QTY_STEP, floor_step, venue_step
 
 VENUE_MODES = ("testnet", "live")
 # Each exchange account has its own halts and daily caps, keyed by its scope: Deribit's by the mode alone
-# ("testnet", "live", as before OKX), OKX's as "okx_<mode>" (only "okx_testnet": OKX demo trading).
-SCOPES = VENUE_MODES + ("okx_testnet",)
+# ("testnet", "live", as before OKX), OKX's as "okx_<mode>" ("okx_testnet": OKX demo trading;
+# "okx_live": OKX production).
+SCOPES = VENUE_MODES + ("okx_testnet", "okx_live")
 
 
 def scope(mode: str, venue: str = "deribit") -> str:
@@ -71,6 +72,39 @@ def caps() -> dict[str, float]:
             "day_premium_usd": _num("EXEC_MAX_DAY_PREMIUM_USD", 250_000)}
 
 
+def okx_live_enabled() -> bool:
+    """OKX production has its own switch: turning Deribit's on never turns OKX's on."""
+    return os.environ.get("EXEC_BOT_OKX_LIVE", "0") == "1"
+
+
+def okx_live_blocker() -> str | None:
+    """Why OKX production orders cannot be created or sent now, or None."""
+    if not okx_live_enabled():
+        return "OKX production is off: Lucas sets EXEC_BOT_OKX_LIVE=1 once the bot's OKX demo run has passed"
+    if config.OKX_DEMO or not config.OKX_CONNECTOR_PRODUCTION:
+        return "the OKX connector is not on production: needs OKX_DEMO=0 and OKX_CONNECTOR_PRODUCTION=1"
+    if not all(okx.okx_keys(False)):
+        return "no OKX production key on this server: set OKX_API_KEY, OKX_API_SECRET and OKX_API_PASSPHRASE"
+    return None
+
+
+def okx_live_connector():
+    """OKX's production connector, or ConnectorError: never the demo one under the 'live' name."""
+    if reason := okx_live_blocker():
+        raise ConnectorError(reason)
+    conn = okx.live_connector()
+    if conn.demo:
+        raise ConnectorError("the OKX connector is on demo trading: refusing to send a live order there")
+    return conn
+
+
+def blocker(mode: str, venue: str = "deribit") -> str | None:
+    """Why ``mode`` orders on ``venue`` cannot be created or sent now (live only), or None."""
+    if mode != "live":
+        return None
+    return okx_live_blocker() if venue == "okx" else live_blocker()
+
+
 def live_blocker() -> str | None:
     """Why production orders cannot be created or sent now, or None."""
     if not live_enabled():
@@ -92,14 +126,16 @@ def live_connector():
     return conn
 
 
-def check_create(mode: str, confirmed: bool) -> str | None:
-    """Why an order of this mode cannot be created, or None."""
+def check_create(mode: str, confirmed: bool, venue: str = "deribit") -> str | None:
+    """Why an order of this mode on ``venue`` cannot be created, or None."""
     if mode not in VENUE_MODES:
         return None
-    if mode == "live" and (reason := live_blocker()):
+    if reason := blocker(mode, venue):
         return reason
     if not confirmed:
-        return f"a {mode} order sends real orders to Deribit {'testnet' if mode == 'testnet' else 'production'}: confirm it first"
+        where = ({"testnet": "OKX demo trading", "live": "OKX production"} if venue == "okx"
+                 else {"testnet": "Deribit testnet", "live": "Deribit production"})[mode]
+        return f"a {mode} order sends real orders to {where}: confirm it first"
     return None
 
 

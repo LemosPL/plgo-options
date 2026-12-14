@@ -86,9 +86,11 @@
     const c = st.counts || {};
     const lt = st.last_tick || {};
     $("xb-cards").innerHTML =
-      card("Modes", ["Paper", st.modes && st.modes.testnet && "Testnet", st.modes && st.modes.okx_testnet && "OKX demo", st.modes && st.modes.live && "Live"].filter(Boolean).join(" · "),
+      card("Modes", ["Paper", st.modes && st.modes.testnet && "Testnet", st.modes && st.modes.okx_testnet && "OKX demo", st.modes && st.modes.live && "Live",
+          st.modes && st.modes.okx_live && "OKX live"].filter(Boolean).join(" · "),
         [st.modes && st.modes.testnet ? used("testnet") : "no testnet key on this server", st.modes && st.modes.okx_testnet ? used("okx_testnet") : "",
           st.modes && st.modes.live ? used("live") : esc(st.live_note || ""),
+          st.modes && st.modes.okx_live ? used("okx_live") : "",
           `max ${fmt(cp.take_contracts)} contracts an IOC`].filter(Boolean).join(" · "), Object.keys(halts).length ? "color:var(--red)" : "")
       + card("Kill switch", st.kill_switch ? "ON" : "off", st.kill_switch ? "nothing is sent while it is on" : "Agents page controls it",
         st.kill_switch ? "color:var(--red)" : "")
@@ -325,14 +327,18 @@
       mode: $("xb-r-mode").value, leftover_rfq: $("xb-r-left").checked };
   }
 
-  // testnet and live orders are sent to Deribit: the server creates them only once confirmed
+  // an account by its scope (rails.scope): where testnet and live orders go
+  const ACCOUNT = { testnet: "Deribit testnet", live: "Deribit PRODUCTION (real money)", okx_testnet: "OKX demo",
+    okx_live: "OKX PRODUCTION (real money)" };
+
+  // testnet and live orders are sent to an exchange: the server creates them only once confirmed
   function confirmVenue(orders, mode) {
     if (mode === "paper") return true;
     const st = lastStatus || {}, cp = st.caps || {};
     // each venue's account has its own daily caps: Deribit's under the mode, OKX's under "okx_<mode>"
     const scopes = [...new Set(orders.map((o) => o.venue === "okx" ? `okx_${mode}` : mode))];
     const capLines = scopes.map((s) => {
-      const td = (st.today || {})[s] || {}, name = s.startsWith("okx_") ? "OKX demo" : `Deribit ${mode}`;
+      const td = (st.today || {})[s] || {}, name = ACCOUNT[s] || s;
       const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL") && (o.venue === "okx") === s.startsWith("okx_"))
         .reduce((a, o) => a + o.qty, 0);
       const left = Math.max(0, (cp.day_contracts || 0) - (td.contracts || 0));
@@ -340,9 +346,8 @@
         + (total > left ? `\n${fmt(total)} option contracts there, ${fmt(left)} left under its cap: the bot stops at the cap, `
           + "the rest waits for tomorrow's (UTC) or is left at the deadline." : "");
     }).join("\n");
-    const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}${o.venue === "okx" ? " (OKX demo)" : ""}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
-    const where = orders.some((o) => o.venue === "okx") ? (mode === "live" ? "Deribit PRODUCTION (real money) and OKX" : "Deribit testnet and OKX demo trading")
-      : `Deribit ${mode === "live" ? "PRODUCTION (real money)" : "testnet"}`;
+    const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}${o.venue === "okx" ? (mode === "live" ? " (OKX PRODUCTION)" : " (OKX demo)") : ""}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
+    const where = scopes.map((s) => ACCOUNT[s] || s).join(" and ");
     const ok = confirm(`Send ${orders.length} order(s) to ${where}?\n\n${lines}\n\n${capLines}`);
     if (ok) orders.forEach((o) => { o.confirmed = true; });
     return ok;
@@ -813,7 +818,7 @@
   $("xb-refresh")?.addEventListener("click", load);
   $("xb-halts")?.addEventListener("click", async (ev) => {
     const b = ev.target.closest(".xb-clear-halt");
-    if (!b || !confirm(`Clear the ${b.dataset.mode} halt? Do it only once the ${b.dataset.mode.startsWith("okx_") ? "OKX demo" : "Deribit"} account matches the fills on this page.`)) return;
+    if (!b || !confirm(`Clear the ${b.dataset.mode} halt? Do it only once the ${ACCOUNT[b.dataset.mode] || b.dataset.mode} account matches the fills on this page.`)) return;
     try { await api("POST", `/api/execution-bot/halt/${b.dataset.mode}/clear`); await load(); } catch (e) { status(e.message, true); }
   });
   $("xb-rest-rfq")?.addEventListener("click", restToRfq);

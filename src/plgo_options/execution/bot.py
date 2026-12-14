@@ -28,10 +28,12 @@ is priced like a Deribit one, off Deribit's spline and index, which are the refe
 but decides on and takes OKX's own book (okx_market.py), net of OKX's taker fee (the demo
 account's own rate on testnet, OKX's regular one in paper), and is margin-checked on creation
 against the OKX account (rails.margin_check through okx.py). Its "testnet" mode is OKX demo
-trading (okx.py); OKX production is not enabled. The perp hedge stays on Deribit whatever its
-options' venue. Each venue's account has its own halt and daily caps (rails.scope: "testnet",
-"live" for Deribit, "okx_testnet"), and the 2-minute rest after a fill is per venue and option:
-a halt on Deribit testnet does not stop OKX demo, nor an OKX fill rest the Deribit book.
+trading (okx.py); its "live" mode OKX production, behind its own switch (rails.okx_live_blocker:
+EXEC_BOT_OKX_LIVE=1, OKX_DEMO=0, OKX_CONNECTOR_PRODUCTION=1 and the production key), apart from
+Deribit's. An OKX batch's perp hedge trades OKX's perp (perp.py). Each venue's account has its own
+halt and daily caps (rails.scope: "testnet", "live" for Deribit, "okx_testnet", "okx_live"), and
+the 2-minute rest after a fill is per venue and option: a halt on Deribit testnet does not stop
+OKX demo, nor an OKX fill rest the Deribit book.
 
 After a fill the bot keeps coming back, working orders or not, until its markouts are taken
 (markouts.py: the market 5 s to 1 h after each fill, recorded at the start of each pass).
@@ -97,10 +99,8 @@ OKX_PERP_FN: perp.PerpFn = okx_market.perp_book   # OKX's ETH-USD-SWAP book, for
 
 def connector_for(o: ThresholdOrder) -> Any:
     """The connector an order's venue and mode send to, or ConnectorError."""
-    if o.venue == "okx":
-        if o.mode != "testnet":
-            raise ConnectorError("OKX production is not enabled: OKX orders run on demo trading (testnet) only")
-        return okx_demo_connector()
+    if o.venue == "okx":   # demo for testnet; production only once rails.okx_live_blocker clears
+        return okx_demo_connector() if o.mode == "testnet" else rails.okx_live_connector()
     return CONNECTORS[o.mode]()
 
 
@@ -206,7 +206,7 @@ async def _tick(o: ThresholdOrder, now: float, action: str, record: bool, **kw) 
 
 
 async def _okx_rate(o: ThresholdOrder) -> float | None:
-    """The OKX demo account's option taker rate for an OKX testnet order (the connector reads it hourly); None
+    """The OKX account's option taker rate for an OKX testnet or live order (the connector reads it hourly); None
     (OKX's regular rate, exchange_quotes.OKX_OPTION_TAKER) in paper, for a Deribit order, or if it cannot be read."""
     if o.venue != "okx" or o.mode == "paper":
         return None

@@ -73,8 +73,8 @@ class OrderCreate(BaseModel):
     leftover_rfq: bool = Field(False, description="at the deadline, send the remainder as a Block RFQ the bot "
                                                  "accepts within the hard limit (testnet)")
     venue: Literal["deribit", "okx"] = Field("deribit", description="the exchange an option order trades on; "
-                                             "OKX: paper or testnet (OKX demo trading) only; its perp is "
-                                             "OKX's ETH-USD-SWAP")
+                                             "OKX: testnet is OKX demo trading, live OKX production (its own "
+                                             "switch, rails.okx_live_blocker); its perp is OKX's ETH-USD-SWAP")
 
 
 async def _listed(instrument: str) -> bool:
@@ -129,15 +129,15 @@ async def status():
         counts[o["status"]] = counts.get(o["status"], 0) + 1
     now = time.time()
     day = {}
-    for s in rails.SCOPES:   # each venue account's own day: "testnet", "live" (Deribit), "okx_testnet"
+    for s in rails.SCOPES:   # each venue account's own day: "testnet", "live" (Deribit), "okx_testnet", "okx_live"
         mode, venue = rails.split_scope(s)
         q, p = await store.day_totals(mode, rails.day_start(now), venue)
         day[s] = {"contracts": q, "premium_usd": p}
-    live_off = rails.live_blocker()
+    live_off, okx_off = rails.live_blocker(), rails.okx_live_blocker()
     return {"kill_switch": await kill_switch_on(), "last_tick": await store.last_run(bot.LOCK),
             "counts": counts, "modes": {"paper": True, "testnet": testnet_configured(), "live": live_off is None,
-                                        "okx_testnet": okx_demo_configured()},
-            "live_note": live_off or "production on", "caps": rails.caps(), "today": day,
+                                        "okx_testnet": okx_demo_configured(), "okx_live": okx_off is None},
+            "live_note": live_off or "production on", "okx_live_note": okx_off or "OKX production on", "caps": rails.caps(), "today": day,
             "halts": await store.halts(), "leftover_rfq": list(leftovers.modes())}
 
 
@@ -156,8 +156,8 @@ async def _okx_listed(instrument: str) -> bool:
 async def _check(req: OrderCreate, now: float) -> str | None:
     """Why the order cannot be created, or None."""
     if req.venue == "okx":
-        if req.mode == "live":
-            return "OKX production is not enabled: OKX orders run in paper or testnet (OKX demo trading)"
+        if req.mode == "live" and (why := rails.okx_live_blocker()):
+            return why
         if req.mode == "testnet" and not okx_demo_configured():
             return ("no OKX demo key on this server: set OKX_DEMO_API_KEY, OKX_DEMO_API_SECRET and "
                     "OKX_DEMO_API_PASSPHRASE")
@@ -167,9 +167,9 @@ async def _check(req: OrderCreate, now: float) -> str | None:
         return "no testnet key on this server: set DERIBIT_TESTNET_CLIENT_ID and DERIBIT_TESTNET_CLIENT_SECRET"
     if req.instrument == perp.INSTRUMENT:  # the hedge: no option checks, no contract cap
         if req.mode != "paper" and not req.confirmed:
-            return rails.check_create(req.mode, False)
-        return rails.live_blocker() if req.mode == "live" else None
-    if err := rails.check_create(req.mode, req.confirmed):
+            return rails.check_create(req.mode, False, req.venue)
+        return rails.blocker(req.mode, req.venue)
+    if err := rails.check_create(req.mode, req.confirmed, req.venue):
         return err
     if not INSTRUMENT.fullmatch(req.instrument):
         return "instrument must look like ETH-25DEC26-2500-C"
@@ -202,20 +202,23 @@ async def _margin(orders: list[OrderCreate]) -> tuple[list[OrderCreate], list[di
     """(the orders the venue lists, the ones it does not with their reason, why none can go or None): the
     margin check of rails.margin_check for a testnet or live batch, all of one mode; paper passes. Each venue's
     orders are checked against its own account with its own open orders: Deribit's, and OKX's on the OKX demo
-    account (okx.OKXConnector's margin methods). Either one short and nothing is created."""
+    or production account (okx.OKXConnector's margin methods). Either one short and nothing is created."""
     mode = orders[0].mode if orders else "paper"
     if mode == "paper" or not orders:
         return orders, [], None
     open_ = [o for o in await store.list_orders(1000) if o["mode"] == mode
              and o["status"] in (store.WORKING, store.PAUSED)]
+    okx_name = "OKX demo" if mode == "testnet" else "OKX production"
     keep, refused = [], []
     for v in ("deribit", "okx"):
         mine = [o for o in orders if o.venue == v]
         if not mine:
             continue
-        name = "OKX demo" if v == "okx" else f"Deribit {mode}"
+        name = okx_name if v == "okx" else f"Deribit {mode}"
         try:
-            conn = okx_demo_connector() if v == "okx" else None   # OKX: demo only (_check)
+            conn = None   # Deribit's: rails.venue(mode)
+            if v == "okx":
+                conn = okx_demo_connector() if mode == "testnet" else rails.okx_live_connector()
             m = await rails.margin_check(mode, [o.model_dump() for o in mine],
                                          [o for o in open_ if o.get("venue", "deribit") == v], conn=conn)
         except ConnectorError as e:
@@ -343,7 +346,7 @@ async def preview(req: PreviewReq):
 
 
 @router.post("/halt/{mode}/clear")
-async def clear_halt(mode: Literal["testnet", "live", "okx_testnet"]):
+async def clear_halt(mode: Literal["testnet", "live", "okx_testnet", "okx_live"]):
     """After someone has checked the account against the page: that account (rails.scope) sends orders again."""
     await store.clear_halt(mode)
     return {"halts": await store.halts()}

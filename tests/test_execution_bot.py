@@ -263,7 +263,7 @@ def test_routes_create_act_and_refuse_live(tmp_path, monkeypatch):
             await routes.act(oid, "resume")
         assert e.value.status_code == 409
         st = await routes.status()
-        assert st["counts"] == {"cancelled": 1} and st["modes"] == {"paper": True, "testnet": routes.testnet_configured(), "live": False, "okx_testnet": routes.okx_demo_configured()}
+        assert st["counts"] == {"cancelled": 1} and st["modes"] == {"paper": True, "testnet": routes.testnet_configured(), "live": False, "okx_testnet": routes.okx_demo_configured(), "okx_live": False}
         assert (await routes.detail(oid))["order"]["id"] == oid
     run(body)
 

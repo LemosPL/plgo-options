@@ -724,6 +724,19 @@ def okx_keys(demo: bool) -> tuple[str, str, str]:
 
 
 _demo: OKXConnector | None = None
+_live: OKXConnector | None = None
+
+
+def live_connector() -> OKXConnector:
+    """The one production connector for this process. Callers go through rails.okx_live_connector, which
+    first checks that production is switched on (EXEC_BOT_OKX_LIVE, OKX_DEMO=0, OKX_CONNECTOR_PRODUCTION=1)."""
+    global _live
+    if _live is None:
+        keys = okx_keys(False)
+        if not all(keys):
+            raise ConnectorError("no OKX production key: set OKX_API_KEY, OKX_API_SECRET and OKX_API_PASSPHRASE")
+        _live = OKXConnector(*keys, demo=False, allow_production=OKX_CONNECTOR_PRODUCTION)
+    return _live
 
 
 def demo_connector() -> OKXConnector:

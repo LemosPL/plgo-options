@@ -136,7 +136,7 @@ def test_bot_sends_okx_testnet_orders_to_okx_demo_and_refuses_okx_live(tmp_path,
         out = await bot.run_tick(NOW + 300, books, _off, okx_books_fn=okx_books)
         (r,) = out["orders"]
         assert r == {"id": live, "action": "connector_down"} and len(okx.sent) == 1
-        assert "OKX production is not enabled" in (await store.order_detail(live))["ticks"][-1]["detail"]
+        assert "OKX production is off" in (await store.order_detail(live))["ticks"][-1]["detail"]
     run(body)
 
 
@@ -210,7 +210,7 @@ def test_routes_check_okx_orders_and_margin_them_on_the_okx_account(tmp_path, mo
         with pytest.raises(HTTPException, match="no OKX demo key"):
             await routes.create(mk(), req)
         monkeypatch.setattr(routes, "okx_demo_configured", lambda: True)
-        with pytest.raises(HTTPException, match="OKX production is not enabled"):
+        with pytest.raises(HTTPException, match="OKX production is off"):
             await routes.create(mk(mode="live"), req)
         with pytest.raises(HTTPException, match="Block RFQ is Deribit's"):
             await routes.create(mk(leftover_rfq=True), req)
@@ -245,11 +245,44 @@ def test_okx_orders_cost_okx_fee_at_the_accounts_rate():
     assert decide(mk("okx"), NOW, fair, 3000, depth, fee_rate=0.0005).best_cost == pytest.approx(base + 0.6)
 
 
-def test_connector_for_never_sends_okx_live():
+def _okx_live_env(monkeypatch, *, on=True, demo=False, production=True, keys=True):
+    from plgo_options import config
+    from plgo_options.execution import okx
+    monkeypatch.setenv("EXEC_BOT_OKX_LIVE", "1" if on else "0")
+    monkeypatch.setattr(config, "OKX_DEMO", demo)
+    monkeypatch.setattr(config, "OKX_CONNECTOR_PRODUCTION", production)
+    monkeypatch.setattr(okx, "OKX_CONNECTOR_PRODUCTION", production)
+    monkeypatch.setattr(okx, "okx_keys", lambda demo: ("k", "s", "p") if keys and not demo else ("", "", ""))
+    monkeypatch.setattr(okx, "_live", None)
+
+
+def test_okx_production_has_its_own_switch_and_never_falls_back_to_demo(monkeypatch):
+    from plgo_options.execution import okx, rails
     from plgo_options.execution.threshold import ThresholdOrder
     o = ThresholdOrder(1, NAME, "buy", 1, 0, NOW, NOW + H, 0.5, 0.7, 0.9, 1, mode="live", venue="okx")
-    with pytest.raises(ConnectorError, match="OKX production"):
+    monkeypatch.setenv("EXEC_BOT_LIVE", "1")                                # Deribit's switch does not open OKX
+    _okx_live_env(monkeypatch, on=False)
+    with pytest.raises(ConnectorError, match="OKX production is off.*EXEC_BOT_OKX_LIVE"):
         bot.connector_for(o)
+    _okx_live_env(monkeypatch, demo=True)
+    assert "OKX_DEMO=0" in rails.okx_live_blocker()
+    _okx_live_env(monkeypatch, production=False)
+    assert "OKX_CONNECTOR_PRODUCTION=1" in rails.okx_live_blocker()
+    _okx_live_env(monkeypatch, keys=False)
+    assert "no OKX production key" in rails.okx_live_blocker()
+    assert rails.check_create("live", True, "okx") == rails.okx_live_blocker()
+    _okx_live_env(monkeypatch)
+    assert rails.okx_live_blocker() is None and rails.blocker("live", "okx") is None
+    conn = bot.connector_for(o)
+    assert conn is okx.live_connector() and conn.demo is False             # production, one per process
+    assert "OKX production: confirm it first" in rails.check_create("live", False, "okx")
+    assert "Deribit testnet: confirm it first" in rails.check_create("testnet", False)
+    demo = ThresholdOrder(2, NAME, "buy", 1, 0, NOW, NOW + H, 0.5, 0.7, 0.9, 1, mode="testnet", venue="okx")
+    monkeypatch.setattr(bot, "okx_demo_connector", lambda: "demo")
+    assert bot.connector_for(demo) == "demo"                               # testnet stays on demo
+    monkeypatch.setattr(okx, "_live", type("Demo", (), {"demo": True})())
+    with pytest.raises(ConnectorError, match="on demo trading: refusing"):
+        rails.okx_live_connector()
 
 
 def test_each_venue_has_its_own_halt_rest_and_day_caps(tmp_path, monkeypatch):
@@ -447,4 +480,46 @@ def test_an_okx_perp_hedge_trades_okx_swap_in_tens_of_usd_on_okx_demo(tmp_path, 
         halts = await store.halts()
         assert "okx_testnet" in halts and "testnet" not in halts       # OKX's account halts, Deribit's trades on
         assert oid2
+    run(body)
+
+
+def test_okx_live_orders_create_on_the_okx_production_account_once_switched_on(tmp_path, monkeypatch):
+    from plgo_options.execution import rails
+    run = _db(tmp_path, "okx_live.db")
+
+    async def listed(_):
+        return {NAME}
+    monkeypatch.setattr(routes.okx_market, "listed", listed)
+    monkeypatch.setenv("EXEC_BOT_LIVE", "0")                                # Deribit production stays off
+
+    async def no_sleep(_):
+        pass
+    monkeypatch.setattr(rails, "SLEEP", no_sleep)
+    req = Request({"type": "http", "headers": [], "session": {}})
+    mk = lambda **kw: routes.OrderCreate(**({"instrument": NAME, "side": "buy", "qty": 10, "hours": 12,  # noqa: E731
+                                             "venue": "okx", "mode": "live"} | kw))
+
+    def demo():
+        raise AssertionError("a live OKX batch is margined on the production account, not demo")
+    monkeypatch.setattr(routes, "okx_demo_connector", demo)
+
+    async def body():
+        _okx_live_env(monkeypatch, on=False)
+        with pytest.raises(HTTPException, match="OKX production is off"):
+            await routes.create(mk(confirmed=True), req)
+        assert (await routes.status())["modes"]["okx_live"] is False
+        _okx_live_env(monkeypatch)
+        monkeypatch.setattr(rails, "okx_live_connector", _OkxMargin)
+        with pytest.raises(HTTPException, match="OKX production: confirm it first"):
+            await routes.create(mk(), req)
+        with pytest.raises(HTTPException, match="production is off: Lucas sets EXEC_BOT_LIVE"):
+            await routes.create(mk(venue="deribit", confirmed=True), req)   # OKX's switch does not open Deribit
+        made = await routes.create(mk(confirmed=True), req)
+        assert made["order"]["venue"] == "okx" and made["order"]["mode"] == "live"
+        with pytest.raises(HTTPException, match=r"not enough margin on OKX production"):
+            await routes.create(mk(qty=60, confirmed=True), req)
+        st = await routes.status()
+        assert st["modes"]["okx_live"] is True and "okx_live" in st["today"]
+        await store.set_halt("okx_live", "test", NOW)
+        assert "okx_live" not in (await routes.clear_halt("okx_live"))["halts"]
     run(body)
