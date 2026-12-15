@@ -87,6 +87,7 @@ async def minute() -> dict:
 
 async def run() -> None:
     log(f"runner started (pid {os.getpid()})")
+    await store.init_exec_tables()   # the web app's startup does this too; the runner may start first after an update
     while True:
         t = time.time()
         try:
