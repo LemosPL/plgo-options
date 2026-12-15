@@ -35,6 +35,15 @@ halt and daily caps (rails.scope: "testnet", "live" for Deribit, "okx_testnet", 
 the 2-minute rest after a fill is per venue and option: a halt on Deribit testnet does not stop
 OKX demo, nor an OKX fill rest the Deribit book.
 
+Routing. A leg sent "to the cheaper exchange" is two orders, one on Deribit and one on OKX, sharing its
+quantity (``route_group``: each takes only what the pair has not filled). On each pass both go through the
+threshold decision on their own book; when both would take, the cheaper one does (cost per contract against
+the spline, fee included), and when it cannot (its connector down, a halt, an IOC that met nothing) the other
+one gets its turn. The OKX order's cost carries its hedge (hedge_adj_usd): the batch's perp hedges each
+venue's fills on that venue's perp, and OKX's perp sits a few bps over Deribit's (6 bps median on
+December, 7-14 Dec 2026), which makes OKX's puts look cheaper and its calls dearer by delta x the gap, given
+back on the hedge. Each order keeps its own venue's rails, halt, caps, cooldown and position checks.
+
 After a fill the bot keeps coming back, working orders or not, until its markouts are taken
 (markouts.py: the market 5 s to 1 h after each fill, recorded at the start of each pass).
 
@@ -56,6 +65,7 @@ mode on a mismatch.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
 import functools
 import time
@@ -75,7 +85,8 @@ from .models import BookDepth, BookTop, OrderIntent, OrderStatus
 from .deribit import ConnectorError, testnet_connector
 from .okx import demo_connector as okx_demo_connector
 from .paper import PaperConnector, deribit_option_fee, okx_option_fee
-from .threshold import MARKET_LOOKBACK, MAX_FIT_ERROR, ThresholdOrder, decide, market_vp, venue_step
+from .threshold import (MARKET_LOOKBACK, MAX_FIT_ERROR, QTY_STEPS, Decision, ThresholdOrder, decide, market_vp,
+                        venue_step)
 
 LOCK, LOCK_TTL = "exec_tick", 120.0
 PERIOD, SPAN = 5.0, 55.0   # a pass every 5 s, for 55 s of each scheduler minute
@@ -216,18 +227,41 @@ async def _okx_rate(o: ThresholdOrder) -> float | None:
         return None
 
 
-async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool,
-                market: float | None = None) -> dict[str, Any]:
+def hedge_adj_usd(o: ThresholdOrder, fair: dict, mids: dict[str, float] | None) -> float:
+    """What a routed OKX order's hedge costs over the same hedge on Deribit, USD per contract (Routing): the
+    option's hedge is -delta of perp bought for a buy, on OKX's perp at its mid against Deribit's."""
+    if o.venue != "okx" or not mids or "okx" not in mids or "deribit" not in mids:
+        return 0.0
+    gap = mids["okx"] - mids["deribit"]
+    delta = float(fair.get("delta") or 0.0)
+    return -delta * gap if o.side == "buy" else delta * gap
+
+
+Plan = tuple  # (Decision, ctx, fair, book, S, depth, fee rate): _decide's
+
+
+async def _decide(o: ThresholdOrder, priced: tuple | str, now: float, market: float | None = None,
+                  adj_usd: float = 0.0) -> Plan | str:
+    """The threshold decision on the order's book, or why there is no price."""
     if isinstance(priced, str):
-        await _tick(o, now, "no_book", record, detail=priced)
-        return {"id": o.id, "action": "no_book", "detail": priced}
+        return priced
     fair, book = priced
     S = book["estimated_delivery_price"]
     depth = _depth(book)
     rate = await _okx_rate(o)
-    d = decide(o, now, fair, S, depth, market=market, fee_rate=rate)
+    d = decide(o, now, fair, S, depth, market=market, fee_rate=rate, adj_usd=adj_usd)
     ctx = dict(theta_vp=d.theta_vp, theta_usd=d.theta_usd, best_cost=d.best_cost, fair_usd=fair["fair"],
                iv=fair["iv"], vega=fair["vega"], S=S)
+    return d, ctx, fair, book, S, depth, rate
+
+
+async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool,
+                market: float | None = None, plan: Plan | str | None = None, adj_usd: float = 0.0) -> dict[str, Any]:
+    plan = plan if plan is not None else await _decide(o, priced, now, market, adj_usd)
+    if isinstance(plan, str):
+        await _tick(o, now, "no_book", record, detail=plan)
+        return {"id": o.id, "action": "no_book", "detail": plan}
+    d, ctx, fair, book, S, depth, rate = plan
     if d.action != "take":
         await _tick(o, now, d.action, record, detail=d.detail, **ctx)
         return {"id": o.id, "action": d.action, "detail": d.detail}
@@ -313,7 +347,12 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
                                         step=venue_step(o.venue)):
             await store.set_halt(acct, bad, now)
             await store.add_tick(o.id, now + 0.001, "mismatch", detail=f"{bad}: {acct} halted")
-    if o.remaining - st.filled_qty < venue_step(o.venue) - 1e-9:
+    left = o.remaining - st.filled_qty
+    if o.route_group is not None:   # the pair is done when no venue can take what is left
+        if left < min(QTY_STEPS.values()) - 1e-9:
+            for i in await store.group_ids(o.id):
+                await store.set_status(i, "filled")
+    elif left < venue_step(o.venue) - 1e-9:
         await store.set_status(o.id, "filled")
     return {"id": o.id, "action": "take", "qty": st.filled_qty, "cost": d.est_cost}
 
@@ -384,7 +423,7 @@ async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bo
     hedges = [o for o in live if o.is_perp]
     live = [o for o in live if not o.is_perp]
     try:
-        await _options(now, live, books_fn, record, out, okx_books_fn)
+        await _options(now, live, books_fn, record, out, okx_books_fn, perp_fn)
     finally:  # the hedges after the options, so they see this pass's fills
         for o in hedges:
             try:
@@ -397,8 +436,59 @@ async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bo
     return out
 
 
+async def _perp_mids(perp_fn: perp.PerpFn) -> dict[str, float]:
+    """Each venue's perp mid, USD, for the routed orders' hedge (hedge_adj_usd), both read at once; a venue whose
+    book is out is left out, and its routed orders then compare without the hedge, which their ticks say."""
+    venues = ("deribit", "okx")
+    books = await asyncio.gather(perp_fn(), OKX_PERP_FN(), return_exceptions=True)
+    return {v: (b["best_bid_price"] + b["best_ask_price"]) / 2 for v, b in zip(venues, books)
+            if isinstance(b, dict) and b.get("best_bid_price") and b.get("best_ask_price")}
+
+
+async def _route(group: list[ThresholdOrder], priced: dict[int, tuple | str], now: float, record: bool,
+                 seen: dict[int, list[float]], mids: dict[str, float], rested: dict) -> list[dict[str, Any]]:
+    """One routed leg's orders (Routing): each decides on its own book; of those that would take, the cheapest
+    goes first, and the next only if it took nothing. One result per order."""
+    plans = {}
+    for o in group:
+        p = priced[o.id]
+        adj = hedge_adj_usd(o, p[0], mids) if not isinstance(p, str) else 0.0
+        plan = await _decide(o, p, now, market_vp(seen.get(o.id, [])), adj)
+        if o.venue == "okx" and not isinstance(plan, str) and not {"deribit", "okx"} <= set(mids):
+            missing = " and ".join(VENUE_NAMES[v] for v in ("deribit", "okx") if v not in mids)
+            plan = (dataclasses.replace(plan[0], detail=f"{plan[0].detail}; without the hedge correction: "
+                                                        f"{missing}'s perp book is out"), *plan[1:])
+        plans[o.id] = plan
+    takes = sorted((o for o in group if not isinstance(plans[o.id], str) and plans[o.id][0].action == "take"),
+                   key=lambda o: plans[o.id][0].best_cost)
+    name = lambda o: VENUE_NAMES.get(o.venue, o.venue)  # noqa: E731
+    results, took = {}, None
+    for o in takes:
+        d = plans[o.id][0]
+        if took is None:
+            others = [x for x in takes if x is not o]
+            if others:
+                d = dataclasses.replace(d, detail=f"{d.detail}; routed here, ${d.best_cost:.2f} against "
+                                                  f"{name(others[0])}'s ${plans[others[0].id][0].best_cost:.2f}")
+            r = await _work(o, priced[o.id], now, record, plan=(d, *plans[o.id][1:]))
+            results[o.id] = r
+            if r["action"] == "take" and r["qty"] > 0:
+                rested[(o.venue, o.instrument)] = now
+                took = o
+            continue
+        wait = Decision("wait", d.theta_vp, d.theta_usd, d.best_cost,
+                        detail=f"routed to {name(took)}: ${plans[took.id][0].best_cost:.2f} there against "
+                               f"${d.best_cost:.2f} here")
+        results[o.id] = await _work(o, priced[o.id], now, record, plan=(wait, *plans[o.id][1:]))
+    for o in group:
+        if o.id not in results:
+            results[o.id] = await _work(o, priced[o.id], now, record, plan=plans[o.id])
+    return [results[o.id] for o in group]
+
+
 async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, record: bool,
-                   out: dict[str, Any], okx_books_fn: OkxBooksFn = okx_market.books) -> None:
+                   out: dict[str, Any], okx_books_fn: OkxBooksFn = okx_market.books,
+                   perp_fn: perp.PerpFn = perp.production_book) -> None:
     rested = await store.last_fill_ts([o.instrument for o in live])
     active = []
     for o in live:
@@ -431,18 +521,37 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
             out["okx_error"] = f"OKX: {type(ex).__name__}: {ex}"
     out["books_secs"] = round(time.time() - t0, 2)
     seen = await store.recent_costs([o.id for o in active], now - MARKET_LOOKBACK)  # threshold.market_vp
+    mids = await _perp_mids(perp_fn) if any(o.route_group is not None and o.venue == "okx" for o in active) else {}
     for e, orders in by_exp.items():
         try:
             priced = await asyncio.to_thread(_price, e, books.get(e, []), orders, now, okx_books)
         except Exception as ex:  # the expiry cannot be priced: say so on each order, go on
             priced = {o.id: f"{e}: {type(ex).__name__}: {ex}" for o in orders}
+        groups: dict[int, list[ThresholdOrder]] = defaultdict(list)
         for o in orders:
+            if o.route_group is not None:
+                groups[o.route_group].append(o)
+        for g in groups.values():
+            if len(g) < 2:   # its pair is resting or done: it works alone
+                continue
+            try:
+                out["orders"] += await _route(g, priced, now, record, seen, mids, rested)
+            except Exception as ex:
+                for o in g:
+                    await store.add_tick(o.id, now, "error", detail=f"{type(ex).__name__}: {ex}")
+                    out["orders"].append({"id": o.id, "action": "error", "detail": str(ex)})
+        routed = {o.id for g in groups.values() if len(g) > 1 for o in g}
+        for o in orders:
+            if o.id in routed:
+                continue
             if now - rested.get((o.venue, o.instrument), -COOLDOWN) < COOLDOWN:  # another order took it this pass
                 await _tick(o, now, "cooldown", record, detail="resting after a fill on the same option")
                 out["orders"].append({"id": o.id, "action": "cooldown"})
                 continue
             try:
-                r = await _work(o, priced[o.id], now, record, market_vp(seen.get(o.id, [])))
+                p = priced[o.id]   # a routed OKX order working alone still hedges on OKX's perp
+                adj = hedge_adj_usd(o, p[0], mids) if o.route_group is not None and not isinstance(p, str) else 0.0
+                r = await _work(o, p, now, record, market_vp(seen.get(o.id, [])), adj_usd=adj)
             except Exception as ex:  # one bad order must not stop the others
                 await store.add_tick(o.id, now, "error", detail=f"{type(ex).__name__}: {ex}")
                 r = {"id": o.id, "action": "error", "detail": str(ex)}

@@ -121,6 +121,9 @@ async def init_exec_tables() -> None:
     # the exchange an option order trades on (9 Dec 2026): Deribit, or OKX
     if "venue" not in have:
         await db.execute("ALTER TABLE exec_orders ADD COLUMN venue TEXT NOT NULL DEFAULT 'deribit'")
+    # one leg worked on both venues (15 Dec 2026): the Deribit order's id, on both orders of the pair
+    if "route_group" not in have:
+        await db.execute("ALTER TABLE exec_orders ADD COLUMN route_group INTEGER")
     await db.commit()
 
 
@@ -130,7 +133,8 @@ def _order(r: Any) -> ThresholdOrder:
                           start_vp=r["start_vp"], end_vp=r["end_vp"], hard_vp=r["hard_vp"], cap=r["cap"],
                           mode=r["mode"], status=r["status"], leftover_rfq=bool(r["leftover_rfq"]),
                           hedge_of=tuple(json.loads(r["hedge_of"])) if r["hedge_of"] else (),
-                          venue=r["venue"] or "deribit")
+                          venue=r["venue"] or "deribit", route_group=r["route_group"],
+                          group_filled=float(r["group_filled"] or 0.0) if "group_filled" in r.keys() else 0.0)
 
 
 async def create_order(instrument: str, side: str, qty: float, deadline_ts: float, start_vp: float,
@@ -146,6 +150,14 @@ async def create_order(instrument: str, side: str, qty: float, deadline_ts: floa
          cap, mode, note, int(leftover_rfq), json.dumps(list(hedge_of)) if hedge_of is not None else None, venue))
     await db.commit()
     return cur.lastrowid
+
+
+async def route(ids: list[int]) -> None:
+    """Make ``ids`` (one leg's Deribit order first, then its OKX one) one routed group: the first's id."""
+    db = await get_db()
+    await db.execute(f"UPDATE exec_orders SET route_group = ? WHERE id IN ({','.join('?' * len(ids))})",
+                     (ids[0], *ids))
+    await db.commit()
 
 
 async def record_rfq_leg(instrument: str, side: str, mode: str, fills: list[dict[str, Any]], note: str,
@@ -165,8 +177,19 @@ async def record_rfq_leg(instrument: str, side: str, mode: str, fills: list[dict
 
 async def working_orders() -> list[ThresholdOrder]:
     db = await get_db()
-    cur = await db.execute("SELECT * FROM exec_orders WHERE status = ? ORDER BY id", (WORKING,))
+    cur = await db.execute(
+        "SELECT o.*, (SELECT COALESCE(SUM(s.filled), 0) FROM exec_orders s WHERE o.route_group IS NOT NULL"
+        " AND s.route_group = o.route_group AND s.id != o.id) AS group_filled"
+        " FROM exec_orders o WHERE o.status = ? ORDER BY o.id", (WORKING,))
     return [_order(r) for r in await cur.fetchall()]
+
+
+async def group_ids(oid: int) -> list[int]:
+    """The orders routed with ``oid`` (bot.py, "Routing"), itself included; just [oid] if it is not routed."""
+    db = await get_db()
+    cur = await db.execute("SELECT s.id FROM exec_orders o JOIN exec_orders s ON s.route_group = o.route_group"
+                           " WHERE o.id = ? ORDER BY s.id", (oid,))
+    return [r[0] for r in await cur.fetchall()] or [oid]
 
 
 async def get_order(oid: int) -> dict[str, Any] | None:

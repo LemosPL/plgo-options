@@ -52,6 +52,13 @@ def vega(F, K, T, vol, DF=1.0):  # USD per vol point
     return DF * F * norm.pdf(d1) * np.sqrt(T) / 100
 
 
+def forward_delta(F, K, T, vol, cp):
+    """Black's forward delta, per unit of the underlying: N(d1) for a call, N(d1) - 1 for a put."""
+    sd = vol * np.sqrt(T)
+    n = float(norm.cdf((np.log(F / K) + 0.5 * sd * sd) / sd))
+    return n if cp == "C" else n - 1.0
+
+
 def implied(price, F, K, T, cp, DF=1.0):
     intrinsic = DF * max(F - K, 0) if cp == "C" else DF * max(K - F, 0)
     if not np.isfinite(price) or price <= intrinsic + 1e-9:
@@ -312,12 +319,13 @@ def fit_error(q: dict, smile: tuple) -> tuple[float, float]:
 def spline_fair(q: dict, K0: float, cp: str, smile: tuple | None = None, loo: bool = False) -> dict:
     """Fair value of (K0, cp) from the arbitrage-free smoothing spline through the OTM
     shrunk-microprice vols of every strike, K0's own quote included: USD price, vol (fraction), vega
-    (USD per vol point), whether K0 lies inside the fitted strikes (outside, the spline
+    (USD per vol point), forward delta, whether K0 lies inside the fitted strikes (outside, the spline
     extrapolates) and whether it is arb-free. ``smile``: spline_smile(q) already fitted,
     shared by the expiry's strikes. ``loo``: refit without K0 instead (leave-one-out)."""
     spl, (lo, hi), free = spline_smile(q, K0) if loo else smile or spline_smile(q)
     k0 = math.log(K0 / q["F"])
     v0 = max(float(spl(k0)) / 100, 1e-4)
     return dict(fair=float(black_vec(q["F"], [K0], q["T"], v0, [cp], q["DF"])[0]), iv=v0,
-                vega=float(vega(q["F"], K0, q["T"], v0, q["DF"])), inside=bool(lo <= k0 <= hi),
+                vega=float(vega(q["F"], K0, q["T"], v0, q["DF"])), delta=forward_delta(q["F"], K0, q["T"], v0, cp),
+                inside=bool(lo <= k0 <= hi),
                 arb_free=free)

@@ -10,6 +10,10 @@ the option orders created with it (``hedge_of``): each pass it brings its own fi
 options' share filled, contracts over contracts. Half the options filled, half the perp. Sent alone,
 it goes all at once.
 
+A routed batch (bot.py, "Routing": each leg on whichever venue is cheaper) has a perp on each venue, each
+the whole batch's hedge, and each keeps pace with its own venue's fills only, over the batch's legs counted
+once: all filled on OKX, OKX's perp hedges it all and Deribit's nothing.
+
 Each step is one IOC on the perp, ``order_type="market"``: the venue's touch, at most
 ``SLIPPAGE_BPS`` from its mid (on testnet, testnet's own book). Steps under ``MIN_USD`` wait for more
 option fills. It finishes when its options have: filled if they all did, otherwise expired at the
@@ -66,11 +70,18 @@ def target(o: ThresholdOrder, options: list[dict[str, Any]]) -> tuple[float, boo
     """(ETH the hedge should have filled by now, whether its options are done, in words)."""
     if not o.hedge_of:
         return o.qty, True, "sent without options: all at once"
+    done = len(options) == len(o.hedge_of) and all(x["status"] in store.FINISHED for x in options)
+    ids = ", ".join(f"#{i}" for i in o.hedge_of)
+    if any(x.get("route_group") is not None for x in options):   # routed: this venue's fills, each leg once
+        legs = [x for x in options if x.get("route_group") in (None, x["id"])]
+        qty = sum(x["qty"] for x in legs)
+        filled = sum(x["filled"] for x in options if (x.get("venue") or "deribit") == o.venue)
+        share = filled / qty if qty else 1.0
+        return o.qty * share, done, (f"{VENUES.get(o.venue, o.venue)}'s fills of options {ids}: {filled:g} of "
+                                     f"{qty:g} ({100 * share:.0f}%)")
     qty = sum(x["qty"] for x in options)
     filled = sum(x["filled"] for x in options)
     share = filled / qty if qty else 1.0
-    done = len(options) == len(o.hedge_of) and all(x["status"] in store.FINISHED for x in options)
-    ids = ", ".join(f"#{i}" for i in o.hedge_of)
     return o.qty * share, done, f"options {ids} {100 * share:.0f}% filled ({filled:g} of {qty:g})"
 
 

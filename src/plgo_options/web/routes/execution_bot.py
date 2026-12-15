@@ -153,8 +153,9 @@ async def _okx_listed(instrument: str) -> bool:
         return False
 
 
-async def _check(req: OrderCreate, now: float) -> str | None:
-    """Why the order cannot be created, or None."""
+async def _check(req: OrderCreate, now: float, twin: bool = False) -> str | None:
+    """Why the order cannot be created, or None. ``twin``: a routed leg's order on the other venue, whose qty
+    is its leg's and need not be whole contracts there (that venue takes what its step allows)."""
     if req.venue == "okx":
         if req.mode == "live" and (why := rails.okx_live_blocker()):
             return why
@@ -176,7 +177,7 @@ async def _check(req: OrderCreate, now: float) -> str | None:
     if not req.start_vp <= req.end_vp <= req.hard_vp:
         return "thresholds must satisfy start_vp <= end_vp <= hard_vp"
     step = venue_step(req.venue)
-    if abs(req.qty / step - round(req.qty / step)) > 1e-6:
+    if not twin and abs(req.qty / step - round(req.qty / step)) > 1e-6:
         return f"qty must be a whole number of contracts: {step:g} ETH on {from_optimizer.VENUES[req.venue]}"
     if parse_exp(req.instrument.split("-")[1]).timestamp() <= now + req.hours * 3600:
         return "the option expires before the deadline"
@@ -246,6 +247,12 @@ async def create(req: OrderCreate, request: Request):
 
 class Batch(BaseModel):
     orders: list[OrderCreate]
+    route: bool = Field(False, description="work each option leg on Deribit and OKX at once, taking on whichever "
+                                           "is cheaper (bot.py, Routing); a leg one venue cannot take stays on "
+                                           "its own venue")
+
+
+OTHER_VENUE = {"deribit": "okx", "okx": "deribit"}
 
 
 @router.post("/orders/batch")
@@ -263,10 +270,28 @@ async def create_batch(req: Batch, request: Request):
             valid.append(o)
     if len({o.mode for o in valid}) > 1:
         raise HTTPException(400, "one mode per batch")
-    valid, unlisted, err = await _margin(valid)
-    refused += unlisted
+    twins, not_routed = [], []   # (leg, its order on the other venue)
+    if req.route:
+        for o in valid:
+            if o.instrument == perp.INSTRUMENT:
+                continue
+            t = o.model_copy(update={"venue": OTHER_VENUE[o.venue], "leftover_rfq": False})
+            if err := await _check(t, now, twin=True):
+                not_routed.append({"instrument": o.instrument, "reason": err})
+            else:
+                twins.append((o, t))
+    kept, unlisted, err = await _margin(valid + [t for _, t in twins])
     if err:
-        return {"created": [], "refused": refused, "error": err, "margin": err}
+        return {"created": [], "refused": refused + unlisted, "error": err, "margin": err}
+    ids = {id(x) for x in kept}
+    refused += [{"instrument": o.instrument, "reason": f"{o.instrument} is not listed on "
+                 f"{from_optimizer.VENUES[o.venue]} {o.mode}"} for o in valid if id(o) not in ids]
+    not_routed += [{"instrument": t.instrument, "reason": f"not listed on {from_optimizer.VENUES[t.venue]} {t.mode}"}
+                   for _, t in twins if id(t) not in ids]
+    valid = [o for o in valid if id(o) in ids]
+    twin_of = {id(o): t for o, t in twins if id(o) in ids and id(t) in ids}
+    if twin_of:
+        return await _create_routed(valid, twin_of, req.orders, by, now, refused, not_routed)
     valid, hedge = await _resize_hedge(req.orders, valid)
     if hedge.get("refused"):
         gone = hedge.pop("refused")
@@ -277,6 +302,40 @@ async def create_batch(req: Batch, request: Request):
         venue_of[oid] = o.venue
         created.append(oid)
     return {"created": created, "refused": refused} | ({"hedge": hedge} if hedge else {})
+
+
+async def _create_routed(valid: list[OrderCreate], twin_of: dict[int, OrderCreate], asked: list[OrderCreate],
+                         by: str, now: float, refused: list[dict], not_routed: list[dict]) -> dict:
+    """A routed batch: each leg with a twin created as a pair (the Deribit order first: its id is the group's),
+    the others alone; then the batch's perp hedge, all venues' summed, once on each venue, each keeping pace
+    with its venue's fills (perp.target)."""
+    valid, hedge = await _resize_hedge(asked, valid)
+    if hedge.get("refused"):
+        gone = hedge.pop("refused")
+        refused += gone if isinstance(gone, list) else [gone]
+    created, pairs, options = [], [], []
+    for o in (x for x in valid if x.instrument != perp.INSTRUMENT):
+        oid = await _create(o, by, now)
+        created.append(oid)
+        options.append(oid)
+        if (t := twin_of.get(id(o))) is not None:
+            tid = await _create(t, by, now)
+            created.append(tid)
+            options.append(tid)
+            pair = [oid, tid] if o.venue == "deribit" else [tid, oid]
+            await store.route(pair)
+            pairs.append(pair)
+    hedges = [x for x in valid if x.instrument == perp.INSTRUMENT]
+    net = round(sum((1.0 if h.side == "buy" else -1.0) * h.qty for h in hedges), 1)
+    if hedges and abs(net) >= HEDGE_MIN:
+        for v in ("deribit", "okx"):
+            h = hedges[0].model_copy(update={"venue": v, "side": "buy" if net > 0 else "sell", "qty": abs(net)})
+            if err := await _check(h, now):
+                refused.append({"instrument": f"{h.instrument} ({from_optimizer.VENUES[v]})", "reason": err})
+            else:
+                created.append(await _create(h, by, now, hedge_of=options))
+    out = {"created": created, "refused": refused, "routed": pairs, "not_routed": not_routed}
+    return out | ({"hedge": hedge} if hedge else {})
 
 
 async def _delta(instrument: str) -> float | None:
@@ -444,14 +503,17 @@ async def act(oid: int, action: Literal["pause", "resume", "cancel"]):
         raise HTTPException(404, f"no order {oid}")
     if o["status"] in store.FINISHED:
         raise HTTPException(409, f"order {oid} is already {o['status']}")
-    if action == "pause":
-        await store.set_status(oid, store.PAUSED)
-    elif action == "resume":
-        if await kill_switch_on():
-            raise HTTPException(409, "the kill switch is on: turn it off before resuming")
-        if time.time() >= o["deadline_ts"]:
-            raise HTTPException(409, "past the deadline: create a new order instead")
-        await store.set_status(oid, store.WORKING)
-    else:
-        await store.set_status(oid, "cancelled", f"cancelled with {o['qty'] - o['filled']:g} unfilled")
+    group = [x for x in await store.orders_by_id(await store.group_ids(oid)) if x["status"] not in store.FINISHED]
+    left = o["qty"] - sum(x["filled"] for x in await store.orders_by_id(await store.group_ids(oid)))
+    for x in group:   # a routed leg's two orders move together (bot.py, Routing)
+        if action == "pause":
+            await store.set_status(x["id"], store.PAUSED)
+        elif action == "resume":
+            if await kill_switch_on():
+                raise HTTPException(409, "the kill switch is on: turn it off before resuming")
+            if time.time() >= o["deadline_ts"]:
+                raise HTTPException(409, "past the deadline: create a new order instead")
+            await store.set_status(x["id"], store.WORKING)
+        else:
+            await store.set_status(x["id"], "cancelled", f"cancelled with {left:g} unfilled")
     return {"order": await store.get_order(oid)}

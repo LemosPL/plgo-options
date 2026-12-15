@@ -102,7 +102,11 @@ class ThresholdOrder:
     status: str = "working"
     leftover_rfq: bool = False  # at the deadline, the remainder goes out as a Block RFQ (leftovers.py)
     hedge_of: tuple[int, ...] = ()  # a perp hedge: the option orders whose fills it keeps pace with (perp.py)
-    venue: str = "deribit"  # where it trades: "deribit" or "okx" (OKX options; the perp hedge stays on Deribit)
+    venue: str = "deribit"  # where it trades: "deribit" or "okx" (each venue's options hedged on its own perp)
+    # Routed: one leg worked on both venues as two orders sharing its quantity (bot.py, "Routing"); the group is
+    # the Deribit order's id, group_filled what the other order of the group has filled
+    route_group: int | None = None
+    group_filled: float = 0.0
 
     @property
     def is_perp(self) -> bool:
@@ -122,7 +126,7 @@ class ThresholdOrder:
 
     @property
     def remaining(self) -> float:
-        return max(self.qty - self.filled, 0.0)
+        return max(self.qty - self.filled - self.group_filled, 0.0)
 
 
 def final_stretch(created_ts: float, deadline_ts: float) -> float:
@@ -179,10 +183,12 @@ class Decision:
 
 
 def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
-           qty_step: float | None = None, market: float | None = None, fee_rate: float | None = None) -> Decision:
+           qty_step: float | None = None, market: float | None = None, fee_rate: float | None = None,
+           adj_usd: float = 0.0) -> Decision:
     """What to take on this pass. ``fair`` is smile_fit.spline_fair's dict; ``market`` is market_vp's. The fee
     is the order's venue's (exchange_quotes.option_fee_usd), at ``fee_rate`` when the account's is known. Takes
-    are whole multiples of ``qty_step``, by default the venue's (1 ETH on Deribit, 0.1 on OKX)."""
+    are whole multiples of ``qty_step``, by default the venue's (1 ETH on Deribit, 0.1 on OKX). ``adj_usd`` is
+    added to every level's cost per contract: a routed OKX order's hedge on OKX's perp (bot.hedge_adj_usd)."""
     fee_fn = functools.partial(_fee, o.venue, fee_rate)
     th_vp = threshold_vp(o, now, market)
     th = th_vp * fair["vega"]
@@ -190,7 +196,7 @@ def decide(o: ThresholdOrder, now: float, fair: dict, S: float, book: BookDepth,
     levels = [(p, a) for p, a in levels if p and a and a > 0]
     if not levels:
         return Decision("no_book", th_vp, th, None, detail=f"no {'offer' if o.side == 'buy' else 'bid'}")
-    costs = [(p, a, level_cost(o.side, p, S, fair["fair"], fee_fn)) for p, a in levels]
+    costs = [(p, a, level_cost(o.side, p, S, fair["fair"], fee_fn) + adj_usd) for p, a in levels]
     best = costs[0][2]
     if TICK_FLOOR == "always" or (TICK_FLOOR == "final" and now >= o.deadline_ts - final_stretch(o.created_ts, o.deadline_ts)):
         p0 = levels[0][0]

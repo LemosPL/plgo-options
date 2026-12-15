@@ -316,15 +316,19 @@
       padding:.45rem .65rem;margin-bottom:.6rem;font-size:.78rem"><b style="color:${w.level === "info" ? "inherit" : "var(--red)"}">${esc(w.title || "Spline off its quotes")}</b> — ${esc(w.message)}</div>`; }).join("");
 
   // OKX orders carry a tag; Deribit is the default and goes untagged
+  // a routed leg's two orders (one per exchange, sharing its quantity) carry their pair's number, the Deribit order's id
   function venueTag(o) {   // a declaration, hoisted: the orders table may render before this line runs
-    return o.venue === "okx" ? ` <span style="font-size:.7rem;padding:0 .3rem;border:1px solid var(--border);border-radius:4px;color:var(--muted)">OKX</span>` : "";
+    const tag = (t, title) => ` <span title="${title || ""}" style="font-size:.7rem;padding:0 .3rem;border:1px solid var(--border);border-radius:4px;color:var(--muted)">${t}</span>`;
+    if (o.route_group != null) return tag(`${o.venue === "okx" ? "OKX" : "Deribit"} · pair #${o.route_group}`,
+      "one leg worked on both exchanges: whichever is cheaper takes; the pair shares the leg's quantity");
+    return o.venue === "okx" ? tag("OKX") : "";
   }
 
   // ── review: an optimizer solution → orders ────────────────────
   function params() {
     const n = (id) => parseFloat($(id).value);
     return { hours: n("xb-r-hours"), start_vp: n("xb-r-start"), end_vp: n("xb-r-end"), hard_vp: n("xb-r-hard"), cap: n("xb-r-cap"),
-      mode: $("xb-r-mode").value, leftover_rfq: $("xb-r-left").checked };
+      mode: $("xb-r-mode").value, leftover_rfq: $("xb-r-left").checked, route: $("xb-r-route").checked };
   }
 
   // an account by its scope (rails.scope): where testnet and live orders go
@@ -332,14 +336,14 @@
     okx_live: "OKX PRODUCTION (real money)" };
 
   // testnet and live orders are sent to an exchange: the server creates them only once confirmed
-  function confirmVenue(orders, mode) {
+  function confirmVenue(orders, mode, route = false) {
     if (mode === "paper") return true;
     const st = lastStatus || {}, cp = st.caps || {};
-    // each venue's account has its own daily caps: Deribit's under the mode, OKX's under "okx_<mode>"
-    const scopes = [...new Set(orders.map((o) => o.venue === "okx" ? `okx_${mode}` : mode))];
+    // each venue's account has its own daily caps: Deribit's under the mode, OKX's under "okx_<mode>"; routed, both
+    const scopes = route ? [mode, `okx_${mode}`] : [...new Set(orders.map((o) => o.venue === "okx" ? `okx_${mode}` : mode))];
     const capLines = scopes.map((s) => {
       const td = (st.today || {})[s] || {}, name = ACCOUNT[s] || s;
-      const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL") && (o.venue === "okx") === s.startsWith("okx_"))
+      const total = orders.filter((o) => !o.instrument.endsWith("-PERPETUAL") && (route || (o.venue === "okx") === s.startsWith("okx_")))
         .reduce((a, o) => a + o.qty, 0);
       const left = Math.max(0, (cp.day_contracts || 0) - (td.contracts || 0));
       return `Today on ${name}: ${fmt(td.contracts || 0)} of ${fmt(cp.day_contracts)} contracts, $${fmt(td.premium_usd || 0)} of $${fmt(cp.day_premium_usd)} premium.`
@@ -348,7 +352,7 @@
     }).join("\n");
     const lines = orders.slice(0, 12).map((o) => `  ${o.side} ${o.qty} ${o.instrument}${o.venue === "okx" ? (mode === "live" ? " (OKX PRODUCTION)" : " (OKX demo)") : ""}`).join("\n") + (orders.length > 12 ? `\n  ... and ${orders.length - 12} more` : "");
     const where = scopes.map((s) => ACCOUNT[s] || s).join(" and ");
-    const ok = confirm(`Send ${orders.length} order(s) to ${where}?\n\n${lines}\n\n${capLines}`);
+    const ok = confirm(`Send ${orders.length} order(s) to ${where}${route ? ", each leg to whichever is cheaper" : ""}?\n\n${lines}\n\n${capLines}`);
     if (ok) orders.forEach((o) => { o.confirmed = true; });
     return ok;
   }
@@ -585,24 +589,27 @@
     document.querySelectorAll(".xb-r-qty").forEach((el) => { qtys[el.dataset.i] = parseFloat(el.value); });
     const picked = [...document.querySelectorAll(".xb-r-pick")].filter((el) => el.checked).map((el) => el.dataset.i);
     if (!picked.length) { status("Tick at least one order.", true); return; }
+    const { route, ...rest } = p;
     const orders = picked.map((i) => {
       const l = review.data.legs[i];
       const venue = l.venue || "deribit";
-      return { instrument: l.instrument, side: l.side, qty: qtys[i], ...p, venue,
+      return { instrument: l.instrument, side: l.side, qty: qtys[i], ...rest, venue,
         leftover_rfq: venue === "okx" ? false : p.leftover_rfq,   // the remainder's Block RFQ is Deribit's
         note: `${review.meta.source || "Optimizer"}: ${l.sources.join(" + ")}`.slice(0, 500) };
     });
-    if (!confirmVenue(orders, p.mode)) return;
+    if (!confirmVenue(orders, p.mode, route)) return;
     $("xb-r-create").disabled = true;
     try {
-      const r = await api("POST", "/api/execution-bot/orders/batch", { orders });
+      const r = await api("POST", "/api/execution-bot/orders/batch", { orders, route });
       const refused = r.refused.map((x) => `${x.instrument}: ${x.reason}`).join("; ");
       if (r.error) {   // the account cannot margin the batch: nothing created, the review stays to shrink it
         status(r.error + (refused ? ` Also refused: ${refused}` : ""), true);
         $("xb-r-create").disabled = false;
         return;
       }
-      status(`${r.created.length} ${p.mode} order(s) created.` + (refused ? ` Refused: ${refused}` : "")
+      const alone = (r.not_routed || []).map((x) => `${x.instrument}: ${x.reason}`).join("; ");
+      status(`${r.created.length} ${p.mode} order(s) created.` + (r.routed ? ` ${r.routed.length} leg(s) on both exchanges.` : "")
+        + (alone ? ` On one exchange only: ${alone}.` : "") + (refused ? ` Refused: ${refused}` : "")
         + (r.hedge && r.hedge.note ? ` ${r.hedge.note}.` : ""), !!refused);
       review = null;
       $("xb-review").style.display = "none";
