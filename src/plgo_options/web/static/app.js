@@ -618,13 +618,19 @@ async function computePayoff() {
   if (legs.length === 0) return;
   $btnCompute.classList.add("loading");
 
-  const apiLegs = legs.map(l => ({
-    strike:  parseFloat(l.strike),
-    type:    l.type,
-    premium: parseFloat(l.premium),
-    quantity: parseFloat(l.quantity),
-    is_long: l.side === "buy",
-  }));
+  // A synthetic forward goes to the payoff API as its two options (zero premium).
+  const apiLegs = legs.flatMap(l => l.type === "SYNF"
+    ? ["C", "P"].map(t => ({
+        strike: parseFloat(l.strike), type: t, premium: 0, quantity: parseFloat(l.quantity),
+        is_long: t === "C" ? l.side === "buy" : l.side !== "buy",
+      }))
+    : [{
+        strike:  parseFloat(l.strike),
+        type:    l.type,
+        premium: parseFloat(l.premium),
+        quantity: parseFloat(l.quantity),
+        is_long: l.side === "buy",
+      }]);
 
   try {
     const data = await post("/api/pricing/payoff", {
@@ -735,7 +741,7 @@ function renderLegs() {
     if (leg.off) tr.className = "leg-off";
     tr.innerHTML = `
       <td style="text-align:center"><input type="checkbox" class="leg-on" data-i="${i}" ${leg.off ? "" : "checked"} title="Include this leg in the pricing (untick to leave it out without deleting it)"></td>
-      <td>${leg.type === "PERP"
+      <td>${leg.type === "SYNF" ? `<select data-i="${i}" data-field="expiry" style="font-size:.72rem;margin-bottom:2px">${expOpts}</select>` : ""}${leg.type === "PERP" || leg.type === "SYNF"
         ? `<div class="perp-tpsl">
              <input type="number" data-i="${i}" data-field="tp" value="${leg.tp || ""}" step="any" placeholder="TP" title="Take profit: the price the perp/forward is closed at in profit (above entry for a buy, below for a sell). Blank = none. The curves stop gaining past it.">
              <input type="number" data-i="${i}" data-field="sl" value="${leg.sl || ""}" step="any" placeholder="SL" title="Stop loss: the price the perp/forward is closed at in loss (below entry for a buy, above for a sell). Blank = none. The curves stop losing past it.">
@@ -751,9 +757,10 @@ function renderLegs() {
           <option value="C" ${leg.type === "C" ? "selected" : ""}>Call</option>
           <option value="P" ${leg.type === "P" ? "selected" : ""}>Put</option>
           <option value="PERP" ${leg.type === "PERP" ? "selected" : ""} title="Perp or forward: linear, entry price in the Strike box, TP/SL in the Expiry box">Perp / Fwd</option>
+          <option value="SYNF" ${leg.type === "SYNF" ? "selected" : ""} title="Synthetic forward booked as a zero-premium call/put pair at one strike (KeyRock style). Sell = sell the call + buy the put; Buy = buy the call + sell the put. Forward price in the Strike box, expiry and TP/SL in the Expiry box.">Synth Fwd (C/P)</option>
         </select>
       </td>
-      <td><input type="number" data-i="${i}" data-field="strike" value="${leg.strike}" step="10" ${leg.type === "PERP" ? 'title="Entry price"' : ""}></td>
+      <td><input type="number" data-i="${i}" data-field="strike" value="${leg.strike}" step="10" ${leg.type === "PERP" ? 'title="Entry price"' : leg.type === "SYNF" ? 'title="Forward price: the strike of both the call and the put"' : ""}></td>
       <td><input type="number" data-i="${i}" data-field="quantity" value="${leg.quantity}" step="1" min="1"></td>
       <td>
         <select data-i="${i}" data-field="counterparty" style="font-size:.72rem" title="Overrides the counterparty dropdown above for THIS leg only — leave on Default to use whatever's selected there. Lets a mixed-counterparty batch (e.g. sent from the optimizer) price each leg via its own real methodology.">
@@ -846,6 +853,14 @@ function applyTemplate(name) {
       break;
     case "short_perp":
       addLeg("sell", "PERP", r(s), "0");
+      break;
+    // Synthetic forward: a zero-premium call/put pair at one strike, priced as
+    // one linear leg with an expiry and TP/SL. Short = sell call + buy put.
+    case "synth_short_fwd":
+      addLeg("sell", "SYNF", r(s), "0");
+      break;
+    case "synth_long_fwd":
+      addLeg("buy", "SYNF", r(s), "0");
       break;
   }
   renderLegs();
@@ -969,7 +984,7 @@ function pricingPerpStops(l) {
   // Only the order is checked: a trailing stop can sit past the entry
   // (a short at 2346.5 with its stop moved down to 2236.5 locks in profit).
   if (hasTp && hasSl && (buy ? sl >= tp : sl <= tp))
-    return { err: `Perp ${l.side} at ${K}: the stop loss (${sl}) must be ${buy ? "below" : "above"} the take profit (${tp}).` };
+    return { err: `${l.type === "SYNF" ? "Synthetic forward" : "Perp"} ${l.side} at ${K}: the stop loss (${sl}) must be ${buy ? "below" : "above"} the take profit (${tp}).` };
   const below = buy ? (hasSl ? sl : null) : (hasTp ? tp : null);
   const above = buy ? (hasTp ? tp : null) : (hasSl ? sl : null);
   return { tp: hasTp ? tp : null, sl: hasSl ? sl : null, lo: below ?? -Infinity, hi: above ?? Infinity };
@@ -995,7 +1010,7 @@ function replicateStrategySync() {
     const s = parseFloat(l.strike);
     if (isNaN(s) || s <= 0) { alert("Each leg must have a valid strike price."); return; }
     if (!l.expiry && String(l.type || "").toUpperCase() !== "PERP") { alert("Each leg must have an expiry selected."); return; }
-    if (String(l.type || "").toUpperCase() === "PERP") {
+    if (["PERP", "SYNF"].includes(String(l.type || "").toUpperCase())) {
       const st = pricingPerpStops(l);
       if (st.err) { alert(st.err); return; }
     }
@@ -1003,10 +1018,12 @@ function replicateStrategySync() {
   if (!volSurface) { alert("Vol surface not loaded yet — wait for page init."); return; }
 
   // Validate all expiries have smile data (exact or interpolated)
-  // A perp has no expiry: only the option legs set the expiry structure.
+  // A perp has no expiry: only the option legs set the expiry structure. A
+  // synthetic forward has one but needs no vol, so it doesn't either.
   const isPerp = l => String(l.type || "").toUpperCase() === "PERP";
-  let uniqueExpiries = [...new Set(legs.filter(l => !isPerp(l)).map(l => l.expiry))];
-  if (!uniqueExpiries.length) uniqueExpiries = [legs[0].expiry || getDefaultExpiry()];
+  const isSynf = l => String(l.type || "").toUpperCase() === "SYNF";
+  let uniqueExpiries = [...new Set(legs.filter(l => !isPerp(l) && !isSynf(l)).map(l => l.expiry))];
+  if (!uniqueExpiries.length) uniqueExpiries = [(legs.find(isSynf) || legs[0]).expiry || getDefaultExpiry()];
   for (const exp of uniqueExpiries) {
     const smile = getSmileForExpiry(exp);
     if (!smile) {
@@ -1066,6 +1083,28 @@ function replicateStrategySync() {
         iv_pct: null, iv_display: null, sigma: 0, bs_premium_usd: 0, bs_premium_eth: 0,
         delta_per: live ? 1 : 0, position_delta: live ? dir * qty : 0, _synthetic: false, cp_mode: null, cp_name: null, is_perp: true,
         tp: st.tp, sl: st.sl,
+      });
+      continue;
+    }
+    if (isSynf(l)) {
+      // Synthetic forward = call - put at one strike, zero premium. With the
+      // pricer's r = 0 and one vol for both (same strike), put-call parity makes
+      // the pair worth exactly qty x (spot - K) at every horizon whatever the
+      // vol, and delta 1 a unit: linear, like a perp, but with an expiry. The
+      // zero-cost (fair) strike is spot; a strike away from it is day-one MTM.
+      // A TP/SL unwinds the pair at that level: P&L frozen past it.
+      const st = pricingPerpStops(l);
+      for (let i = 0; i < nPts; i++) {
+        const v = dir * qty * (Math.min(Math.max(spots[i], st.lo), st.hi) - K);
+        pnlAllExpired[i] += v; pnlNow[i] += v; pnlFirstExpiry[i] += v;
+      }
+      const live = spot > st.lo && spot < st.hi;
+      const sm = getSmileForExpiry(l.expiry);
+      legDetails.push({
+        expiry: l.expiry, dte: sm ? sm.dte : null, strike: K, type: "SYNF", side: l.side, quantity: qty,
+        iv_pct: null, iv_display: null, sigma: 0, bs_premium_usd: 0, bs_premium_eth: 0,
+        delta_per: live ? 1 : 0, position_delta: live ? dir * qty : 0, _synthetic: false, cp_mode: null, cp_name: null,
+        is_perp: true, is_synf: true, tp: st.tp, sl: st.sl, day1: dir * qty * (spot - K),
       });
       continue;
     }
@@ -1227,7 +1266,21 @@ function replicateStrategySync() {
     const sideColor = d.side === "buy" ? "var(--accent)" : "var(--orange)";
     const typeColor = d.is_perp ? "var(--accent)" : d.type === "C" ? "var(--green)" : "var(--red)";
     let srcLabel;
-    if (d.is_perp) {
+    if (d.is_synf) {
+      // Zero-cost pair: the fair strike is spot, so the strike's distance from
+      // it is the day-one MTM (from our side). TP/SL lock in P&L at each level.
+      const dirD = d.side === "buy" ? 1 : -1;
+      const sgn = v => `${v >= 0 ? "+" : "-"}${fmtUsd(v)}`;
+      const at = lvl => dirD * d.quantity * (lvl - d.strike);
+      const stops = [d.tp != null ? `TP ${fmtStrike(d.tp)}` : "", d.sl != null ? `SL ${fmtStrike(d.sl)}` : ""].filter(Boolean);
+      const tip = [`${d.side === "sell" ? "Sell call + buy put" : "Buy call + sell put"} at ${fmtStrike(d.strike)}, zero premium`,
+                   `Fair (zero-cost) strike = spot ${fmtStrike(spot)}`,
+                   `Day-one MTM at this strike: ${sgn(d.day1)}`,
+                   d.tp != null ? `TP ${fmtStrike(d.tp)}: ${sgn(at(d.tp))}` : "",
+                   d.sl != null ? `SL ${fmtStrike(d.sl)}: ${sgn(at(d.sl))}` : ""].filter(Boolean).join("&#10;");
+      srcLabel = `<span style="color:var(--muted)" title="${tip}">Zero-cost C/P · day-one <span class="${d.day1 >= 0 ? "mtm-pos" : "mtm-neg"}">${sgn(d.day1)}</span>` +
+        (stops.length ? ` · ${stops.join(" / ")}` : "") + `</span>`;
+    } else if (d.is_perp) {
       const stops = [d.tp != null ? `TP ${fmtStrike(d.tp)}` : "", d.sl != null ? `SL ${fmtStrike(d.sl)}` : ""].filter(Boolean);
       if (stops.length) {
         // P&L locked in at each stop (signed, from our side).
@@ -1260,9 +1313,9 @@ function replicateStrategySync() {
     tr.innerHTML = `
       <td style="font-size:.75rem">${d.expiry}</td>
       <td style="color:${sideColor}">${d.side.toUpperCase()}</td>
-      <td style="color:${typeColor}">${d.is_perp ? "Perp" : d.type === "C" ? "Call" : "Put"}</td>
-      <td${d.is_perp ? ' title="Entry price"' : ""}>${fmtStrike(d.strike)}</td>
-      <td>${d.is_perp ? "—" : d.dte + "d"}</td>
+      <td style="color:${typeColor}">${d.is_synf ? "Synth Fwd" : d.is_perp ? "Perp" : d.type === "C" ? "Call" : "Put"}</td>
+      <td${d.is_synf ? ' title="Forward price (strike of the call and the put)"' : d.is_perp ? ' title="Entry price"' : ""}>${fmtStrike(d.strike)}</td>
+      <td>${d.is_synf && d.dte != null ? d.dte + "d" : d.is_perp ? "—" : d.dte + "d"}</td>
       <td>${ivCell}</td>
       <td style="font-family:monospace">${d.quantity.toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
       <td style="font-family:monospace">$${fmtPrem(d.bs_premium_usd)}</td>
@@ -1442,6 +1495,13 @@ document.getElementById("btn-send-to-sb").addEventListener("click", () => {
   const legs = pricingActiveLegs();
   if (legs.length === 0) { alert(legsAllOff() ? "Every leg is unticked: tick the ones to send." : "No legs to send — add legs first."); return; }
   for (const l of legs) {
+    if (l.type === "SYNF") {
+      // The Strategy Builder has no synthetic forward: send its two options.
+      const K = parseFloat(l.strike) || 0, q = parseFloat(l.quantity) || 1000, other = l.side === "buy" ? "sell" : "buy";
+      sbAddLeg(l.side, "C", K, q, l.expiry || "");
+      sbAddLeg(other, "P", K, q, l.expiry || "");
+      continue;
+    }
     sbAddLeg(l.side, l.type, parseFloat(l.strike) || 0, parseFloat(l.quantity) || 1000, l.expiry || "");
   }
   // Switch to Strategy Builder tab
