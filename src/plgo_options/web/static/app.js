@@ -4321,16 +4321,19 @@ let pfOldSet = new Set();  // trade IDs in old portfolio (user-selected)
 let pfNewSet = new Set();  // trade IDs in new portfolio (user-selected)
 
 // ── Load ──────────────────────────────────────────────────
-// Deribit ETH account card: read-only, beside the book and outside its totals
+// Deribit ETH account card: read-only, beside the book and outside its totals.
+// Production account only: the testnet (demo) account says nothing about the book.
 async function pfLoadDeribit() {
   const $card = document.getElementById("pf-deribit");
-  $card.style.display = currentAsset === "ETH" ? "" : "none";
+  $card.style.display = "none";
   if (currentAsset !== "ETH") return;
   const $error = document.getElementById("pf-deribit-error");
   const $body = document.getElementById("pf-deribit-body");
   const eth = v => (v ?? 0).toFixed(4);
   try {
     const d = await get("/api/execution/deribit-portfolio");
+    if (d.network !== "Production") return;
+    $card.style.display = "";
     document.getElementById("pf-deribit-network").textContent = d.network;
     $body.style.display = d.connected ? "" : "none";
     $error.textContent = d.connected ? "" : `Not connected: ${d.error}`;
