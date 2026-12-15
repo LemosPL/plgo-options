@@ -18,6 +18,10 @@ OKX (ETH-USD options, coin-margined like Deribit's: quoted in ETH, 1 ETH a contr
 08:00 UTC expiries) comes from two public calls: market/tickers for the touch and
 public/opt-summary for each expiry's forward (fwdPx), which plays the part of
 Deribit's underlying_price.
+
+Each load also keeps the venue's listing, every option it has (quoted or not), so the
+optimizer offers a venue only the expiries and strikes it lists (``listed``): OKX's grid is
+coarser than Deribit's, whose vol surface the candidate strikes come from.
 """
 
 from __future__ import annotations
@@ -36,6 +40,8 @@ logger = logging.getLogger(__name__)
 # (venue, asset) -> {(expiry_date, strike, opt): (bid_iv_pct, ask_iv_pct)}
 _QUOTES: dict[tuple[str, str], dict[tuple[date, float, str], tuple[float, float]]] = {}
 _LOADED_ON: dict[tuple[str, str], date] = {}
+# (venue, asset) -> {(expiry_date, strike, opt)}: every option listed, two-sided or not
+_LISTED: dict[tuple[str, str], set[tuple[date, float, str]]] = {}
 
 _EXPIRY_HOUR_UTC = 8  # Deribit options expire at 08:00 UTC
 
@@ -74,6 +80,44 @@ def parse(summaries: list[dict[str, Any]], now: datetime) -> dict:
     return out
 
 
+def listing(names: list[str]) -> set[tuple[date, float, str]]:
+    """Deribit-style option names (ETH-25DEC26-1600-C) -> {(expiry, strike, opt)}."""
+    out = set()
+    for n in names:
+        parts = str(n).split("-")
+        if len(parts) != 4 or parts[3] not in ("C", "P"):
+            continue
+        try:
+            out.add((datetime.strptime(parts[1], "%d%b%y").date(), float(parts[2]), parts[3]))
+        except ValueError:
+            continue
+    return out
+
+
+def okx_names(tickers: list[dict[str, Any]]) -> list[str]:
+    """OKX option ids (ETH-USD-261225-1600-C) as Deribit-style names (ETH-25DEC26-1600-C)."""
+    out = []
+    for t in tickers:
+        parts = str(t.get("instId", "")).split("-")
+        if len(parts) != 5:
+            continue
+        try:
+            out.append(f"{parts[0]}-{datetime.strptime(parts[2], '%y%m%d'):%d%b%y}-{parts[3]}-{parts[4]}".upper())
+        except ValueError:
+            continue
+    return out
+
+
+def listed(venue: str, asset: str, expiry: date, strike: float, opt: str, today: date) -> bool | None:
+    """Whether ``venue`` lists the option, from its listing loaded on ``today``; None when no
+    listing of that day is held (not loaded, or a replay of another day): then nothing is known."""
+    key = (str(venue).strip().lower(), asset.upper())
+    names = _LISTED.get(key)
+    if not names or _LOADED_ON.get(key) != today:
+        return None
+    return (expiry, float(strike), opt) in names
+
+
 OKX_API = "https://www.okx.com/api/v5"
 
 
@@ -83,11 +127,11 @@ def parse_okx(tickers: list[dict[str, Any]], summary: list[dict[str, Any]], now:
     fwd = {s.get("instId"): s.get("fwdPx") for s in summary}
     rows = []
     for t in tickers:
-        parts = str(t.get("instId", "")).split("-")  # ETH-USD-261225-1600-C
-        if len(parts) != 5:
+        name = okx_names([t])   # ETH-USD-261225-1600-C -> ETH-25DEC26-1600-C
+        if not name:
             continue
         try:
-            rows.append({"instrument_name": f"{parts[0]}-{datetime.strptime(parts[2], '%y%m%d'):%d%b%y}-{parts[3]}-{parts[4]}".upper(),
+            rows.append({"instrument_name": name[0],
                          "bid_price": float(t.get("bidPx") or 0), "ask_price": float(t.get("askPx") or 0),
                          "underlying_price": float(fwd.get(t.get("instId")) or 0)})
         except ValueError:
@@ -118,6 +162,7 @@ async def load(venue: str = "Deribit", asset: str = "ETH", client: Any = None) -
     if key[0] == "okx":
         tickers, summary = await _okx_summaries(asset)
         _QUOTES[key] = parse_okx(tickers, summary, now)
+        _LISTED[key] = listing(okx_names(tickers))
         _LOADED_ON[key] = date.today()
         logger.info("exchange quotes: %s %s, %d two-sided", venue, asset, len(_QUOTES[key]))
         return len(_QUOTES[key])
@@ -127,6 +172,7 @@ async def load(venue: str = "Deribit", asset: str = "ETH", client: Any = None) -
     summaries = await client._get("get_book_summary_by_currency",
                                   {"currency": asset.upper(), "kind": "option"})
     _QUOTES[key] = parse(summaries, now)
+    _LISTED[key] = listing([s.get("instrument_name", "") for s in summaries])
     _LOADED_ON[key] = date.today()  # local, like the optimizer's datetime.today()
     logger.info("exchange quotes: %s %s, %d two-sided", venue, asset, len(_QUOTES[key]))
     return len(_QUOTES[key])

@@ -31,6 +31,7 @@ from .option_smile import OptionSmile
 from .snapshot import load_snapshot_dict
 from .optimizer_utils import expiry_sort_key, safe_num
 from ..pricing.cpty_pricing import resolve_price as resolve_cpty_price
+from ..pricing.exchange_quotes import listed as venue_lists
 
 #from .portfolio import load_positions
 
@@ -203,11 +204,19 @@ class BaseOptimizer:
                 if getattr(p, "counterparty", None)
             }) or ["Deribit"]
 
+        # An exchange whose listing was loaded today (exchange_quotes.listed: Deribit, OKX) is
+        # offered only the options it lists: the strikes below are the vol surface's (Deribit's),
+        # and OKX lists fewer. A venue with no listing of today (an OTC counterparty, a replay)
+        # is offered every strike, as before. Held options are added below whatever the listing.
+        unlisted: dict[str, int] = defaultdict(int)
+        today = self.today.date() if isinstance(self.today, datetime) else self.today
+
         tt = 0
         for smile in matching_smiles:
             expiry_code = smile["expiry_code"]
             expiry_date = smile["expiry_date"]
             dte = (datetime.strptime(expiry_date, "%Y-%m-%d") - self.today).days
+            expiry_day = datetime.strptime(expiry_date, "%Y-%m-%d").date()
             strikes = smile["strikes"]
             ivs = smile["ivs"]
 
@@ -241,6 +250,9 @@ class BaseOptimizer:
                             # still holds a hedge there; perp candidates are added
                             # separately below.
                             continue
+                        if venue_lists(counterparty, self.asset, expiry_day, strike, opt, today) is False:
+                            unlisted[counterparty] += 1
+                            continue
                         c = self.create_candidate(S, strike, 0., sigma, opt, expiry_code, expiry_date, dte, counterparty)
                         candidates.append(c)
 
@@ -270,6 +282,8 @@ class BaseOptimizer:
                         candidate_by_key[(c.expiry_code, c.strike, c.opt, c.counterparty)] = c
                         candidates.append(c)
                 tt += 1  # was `+= 11` — walk held_keys_by_expiry one entry at a time, not 11
+        for cp, n in unlisted.items():
+            print(f"candidates: {n} {cp} options left out, not listed there")
         # Perpetual future: delta=1, no gamma/theta/vega. A perp is a standing
         # instrument, not tied to any options expiry, so it's always in the
         # candidate universe (unlike option legs, which are scoped to
