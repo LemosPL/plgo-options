@@ -1853,185 +1853,11 @@ function tmRenderSummary() {
   const thetaAll = totalTheta + fwTheta;
   $theta.textContent = thetaAll.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   $theta.style.color = thetaAll >= 0 ? "var(--green)" : "var(--red)";
-  $theta.title = fwNote ? `${fwNote}: forward carry ${fwTheta.toFixed(2)}/day` : "Daily decay by counterparty";
+  $theta.title = fwNote ? `${fwNote}: forward carry ${fwTheta.toFixed(2)}/day` : "";
 
   const $vega = document.getElementById("tm-vega");
   $vega.textContent = totalVega.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  tmRenderDecay(active, totalTheta);
-}
-
-// Daily decay by counterparty, laid out like the trades table: one row per
-// active trade under its counterparty's subtotal, with the decay calendar
-// (time value lost per calendar month) instead of theta x days. Ticks share
-// tmSelected with the trades table.
-const tmDecayOpen = new Set();
-let tmDecaySort = { col: "_total", asc: true };
-function tmIsPriced(t) { return Array.isArray(t.value_path) && t.value_path.length === tmDecayCal.length; }
-function tmDecayRow(list, cols) {
-  const d = tmDecayOf(list);
-  const r = { n: list.length, unpriced: d.unpriced, _day: d.day, _total: d.total, longs: 0, shorts: 0,
-              current_mtm: list.reduce((a, t) => a + (t.current_mtm || 0), 0), ids: list.map(t => t.db_id || t.id) };
-  cols.forEach(c => { r[c.key] = c.idx.reduce((a, i) => a + d.months[i], 0); });
-  list.forEach(t => {
-    const x = tmDecayOf([t]).total;
-    if ((t.net_qty || 0) > 0) r.longs += x; else r.shorts += x;
-  });
-  return r;
-}
-function tmRenderDecay(active, totalTheta) {
-  const body = document.getElementById("tm-decay-body"), head = document.getElementById("tm-decay-head");
-  if (!body || !head) return;
-  const isFil = currentAsset === "FIL";
-  const usd = v => (v < 0 ? "-$" : "$") + Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 0 });
-  const cls = v => v > 0 ? "mtm-pos" : v < 0 ? "mtm-neg" : "";
-  const money = v => `<td class="${cls(v)}">${Math.abs(v) < 0.5 ? '<span style="opacity:.35">-</span>' : usd(v)}</td>`;
-  const num = (v, d) => v == null || v === "" ? "--" : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
-  const cols = tmDecayColumns(active);
-  const nCols = 11 + cols.length + 2;
-  const th = (key, label, title, left) => `<th class="sortable" data-dcol="${key}"${left ? ' style="text-align:left"' : ""}${title ? ` title="${title}"` : ""}>${label}</th>`;
-  head.innerHTML = "<tr>" +
-    '<th style="width:30px"><input type="checkbox" id="tm-decay-check-all" title="Select all active trades"></th>' +
-    th("counterparty", "Counterparty", "Click a counterparty row to open / close its trades", true) +
-    th("side", "Side", "", true) + th("option_type", "Type", "", true) + th("instrument", "Instrument", "", true) +
-    th("expiry", "Expiry") + th("days_remaining", "DTE") + th("strike", "Strike") + th("net_qty", "Qty") +
-    th("theta", "&Theta; / contract", "Theta per contract (the trades table's &Theta;): negative for every option, the side sets the sign") +
-    th("_day", "Today / day", "Theta x signed qty: today's speed of decay only - it rises toward expiry") +
-    cols.map(c => th(c.key, c.label, "Time value lost in this calendar month at today's spot and vol")).join("") +
-    th("_total", "Total to expiry", "All the time value still to decay (or to earn) until the positions expire") +
-    th("current_mtm", "MTM") + "</tr>";
-  const legs = active.map(t => Object.assign({}, t, tmDecayRow([t], cols)));
-  const byCp = {};
-  legs.forEach(t => { (byCp[t.counterparty || "(none)"] = byCp[t.counterparty || "(none)"] || []).push(t); });
-  const { col, asc } = tmDecaySort;
-  const cmp = (x, y) => {
-    const a = x[col], b = y[col];
-    if (typeof a === "number" || typeof b === "number") return asc ? (a || 0) - (b || 0) : (b || 0) - (a || 0);
-    return asc ? String(a || "").localeCompare(String(b || "")) : String(b || "").localeCompare(String(a || ""));
-  };
-  const groups = Object.entries(byCp).map(([cp, list]) => Object.assign({ cp, list: list.sort(cmp) }, tmDecayRow(list, cols)))
-    .sort((x, y) => (col === "counterparty" || typeof x[col] !== "number")
-      ? (asc ? x.cp.localeCompare(y.cp) : y.cp.localeCompare(x.cp)) : cmp(x, y));
-  const allIds = legs.map(t => t.db_id || t.id);
-  const ticked = ids => ids.length > 0 && ids.every(id => tmSelected.has(id));
-  const some = ids => ids.some(id => tmSelected.has(id));
-  const tail = r => money(r._day) + cols.map(c => money(r[c.key])).join("") + money(r._total) + money(r.current_mtm);
-  const note = r => `<td class="tm-decay-note" colspan="8">to expiry: bought legs <span class="${cls(r.longs)}">${usd(r.longs)}</span> &middot; ` +
-    `sold legs <span class="${cls(r.shorts)}">${usd(r.shorts)}</span>` +
-    (r.unpriced ? ` &middot; <span style="color:#f59e0b">${r.unpriced} not priced</span>` : "") + "</td>";
-  let html = "";
-  groups.forEach(g => {
-    const open = tmDecayOpen.has(g.cp);
-    html += `<tr class="tm-decay-group" data-decay-cp="${g.cp}">` +
-      `<td><input type="checkbox" class="tm-decay-gcheck" data-cp="${g.cp}" ${ticked(g.ids) ? "checked" : ""}></td>` +
-      `<td style="text-align:left">${open ? "&#9662;" : "&#9656;"} ${g.cp} <span style="font-weight:400;color:var(--muted)">(${g.n})</span></td>` +
-      note(g) + tail(g) + "</tr>";
-    if (!open) return;
-    g.list.forEach(t => {
-      const tid = t.db_id || t.id, priced = tmIsPriced(t);
-      const side = (t.side || "").toLowerCase();
-      const sideCls = side.includes("buy") || side.includes("long") ? "qty-long" : "qty-short";
-      html += `<tr class="${tmSelected.has(tid) ? "tm-row-selected" : ""}">` +
-        `<td><input type="checkbox" class="tm-decay-check" data-tid="${tid}" ${tmSelected.has(tid) ? "checked" : ""}></td>` +
-        `<td style="text-align:left;padding-left:1.4rem;color:var(--muted)">${t.counterparty || ""}</td>` +
-        `<td style="text-align:left" class="${sideCls}">${t.side || ""}</td><td style="text-align:left">${t.option_type || ""}</td>` +
-        `<td style="text-align:left">${t.instrument || ""}</td><td>${t.expiry || ""}</td><td>${t.days_remaining || 0}</td>` +
-        `<td>${num(t.strike, isFil ? 4 : 0)}</td><td class="${sideCls}">${num(t.net_qty, 0)}</td>` +
-        `<td>${t.theta == null ? "--" : Number(t.theta).toFixed(4)}</td>` +
-        (priced ? tail(t) : `<td colspan="${cols.length + 2}" style="color:#f59e0b">not priced</td>` + money(t.current_mtm || 0)) + "</tr>";
-    });
-  });
-  if (!groups.length) {
-    html = `<tr><td colspan="${nCols}" style="text-align:center;color:var(--muted)">No active trades.</td></tr>`;
-  } else {
-    const tot = tmDecayRow(legs, cols);
-    html += `<tr class="tm-decay-total"><td></td><td style="text-align:left">Total (${tot.n})</td>` + note(tot) + tail(tot) + "</tr>";
-  }
-  body.innerHTML = html;
-  const all = document.getElementById("tm-decay-check-all");
-  if (all) { all.checked = ticked(allIds); all.indeterminate = !all.checked && some(allIds); }
-  document.querySelectorAll("#tm-decay-table th[data-dcol]").forEach(x => {
-    x.classList.toggle("sort-asc", x.dataset.dcol === col && asc);
-    x.classList.toggle("sort-desc", x.dataset.dcol === col && !asc);
-  });
-  const t = document.getElementById("tm-decay-total");
-  if (t) t.textContent = `- today ${usd(totalTheta)} / day, ${usd(tmDecayOf(active).total)} to expiry (${currentAsset} book)`;
-  tmDecayGroupIds = Object.fromEntries(groups.map(g => [g.cp, g.ids]));
-  tmDecayAllIds = allIds;
-  tmWireDecay();
-  tmRenderDecayChart(groups);
-}
-// Time value still to decay, per counterparty, from now to the last month-end
-// that matters: the slope is the decay, steeper toward each expiry.
-function tmRenderDecayChart(groups) {
-  const el = document.getElementById("tm-decay-chart");
-  if (!el || typeof Plotly === "undefined") return;
-  if (!groups.length || tmDecayCal.length < 2) { el.innerHTML = ""; return; }
-  let last = 1;
-  groups.forEach(g => g.list.forEach(t => {
-    const p = t.value_path || [];
-    for (let i = p.length - 1; i > 0; i--) if (Math.abs(p[i] - p[i - 1]) > 0.5) { last = Math.max(last, i); break; }
-  }));
-  const pts = tmDecayCal.slice(0, last + 1);
-  const remaining = list => pts.map((_, i) => list.reduce((a, t) => {
-    const p = t.value_path;
-    return Array.isArray(p) && p.length === tmDecayCal.length ? a + (p[i] - p[p.length - 1]) : a;
-  }, 0));
-  const x = pts.map(c => c.date);
-  const traces = groups.map(g => ({ x, y: remaining(g.list), name: g.cp, mode: "lines+markers", line: { shape: "linear" } }));
-  traces.push({ x, y: remaining(groups.flatMap(g => g.list)), name: "Total", mode: "lines+markers", line: { width: 3, dash: "dot" } });
-  const dark = document.body.classList.contains("dark") || getComputedStyle(document.body).backgroundColor.startsWith("rgb(1");
-  Plotly.react(el, traces, {
-    title: { text: "Time value still to decay (today's spot & vol)", font: { size: 12 } },
-    margin: { l: 70, r: 10, t: 30, b: 35 }, hovermode: "x unified",
-    yaxis: { tickprefix: "$", tickformat: ",.0f", zeroline: true },
-    xaxis: { type: "date", tickformat: "%d %b %y" },
-    legend: { orientation: "h", y: -0.2 },
-    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
-    font: { color: dark ? "#c9d1d9" : "#333", size: 11 },
-  }, { displayModeBar: false, responsive: true });
-}
-let tmDecayGroupIds = {}, tmDecayAllIds = [];
-function tmRedrawDecay() {
-  const act = tmEnriched.filter(x => x.db_status === "active");
-  tmRenderDecay(act, act.reduce((a, x) => a + (x.theta || 0) * (x.net_qty || 0), 0));
-}
-function tmDecaySelectionChanged() {
-  tmRenderTable();
-  tmUpdateBulkUI();                                   // redraws this table too
-}
-function tmWireDecay() {
-  const table = document.getElementById("tm-decay-table");
-  if (!table || table.dataset.wired) return;
-  table.dataset.wired = "1";
-  table.addEventListener("change", ev => {
-    const c = ev.target;
-    if (c.classList.contains("tm-decay-check")) {
-      const id = Number(c.dataset.tid);
-      if (c.checked) tmSelected.add(id); else tmSelected.delete(id);
-    } else if (c.classList.contains("tm-decay-gcheck")) {
-      (tmDecayGroupIds[c.dataset.cp] || []).forEach(id => { if (c.checked) tmSelected.add(id); else tmSelected.delete(id); });
-    } else if (c.id === "tm-decay-check-all") {
-      tmDecayAllIds.forEach(id => { if (c.checked) tmSelected.add(id); else tmSelected.delete(id); });
-    } else return;
-    tmDecaySelectionChanged();
-  });
-  table.addEventListener("click", ev => {
-    if (ev.target.closest("input")) return;
-    const th = ev.target.closest("th[data-dcol]");
-    if (th) {
-      const c = th.dataset.dcol;
-      tmDecaySort = { col: c, asc: tmDecaySort.col === c ? !tmDecaySort.asc : c.startsWith("_") || c === "current_mtm" };
-      tmRedrawDecay();
-      return;
-    }
-    const gr = ev.target.closest("tr.tm-decay-group");
-    if (gr) {
-      const cp = gr.dataset.decayCp;
-      if (tmDecayOpen.has(cp)) tmDecayOpen.delete(cp); else tmDecayOpen.add(cp);
-      tmRedrawDecay();
-    }
-  });
 }
 
 // Stop-loss / take-profit status pill for a forward (`levels` from the
@@ -3191,7 +3017,6 @@ function tmUpdateBulkUI() {
   const { active, expired } = tmSelectedByStatus();
   tmRenderSelectedDecay(active);
   tmRenderSelectionTotals();
-  if (typeof tmRedrawDecay === "function" && tmLoaded) tmRedrawDecay();
   const $expire = document.getElementById("btn-tm-bulk-expire");
   const $delete = document.getElementById("btn-tm-bulk-delete");
   const $react = document.getElementById("btn-tm-bulk-reactivate");
@@ -17662,13 +17487,6 @@ function mtmhCloseModal() {
 // Wire up MTM history UI once DOM is ready
 (function initMtmHistoryUi() {
   const setup = () => {
-    const thetaCard = document.getElementById("tm-theta-card");
-    if (thetaCard) thetaCard.addEventListener("click", () => {
-      const d = document.getElementById("tm-decay-details");
-      if (!d) return;
-      d.open = true;
-      document.getElementById("tm-decay").scrollIntoView({ behavior: "smooth", block: "start" });
-    });
     const card = document.getElementById("tm-mtm-card");
     if (card) card.addEventListener("click", mtmhOpenModal);
 

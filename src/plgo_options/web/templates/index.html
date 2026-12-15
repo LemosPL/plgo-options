@@ -268,7 +268,7 @@
           <span class="risk-label">&Gamma; Gamma</span>
           <span class="risk-value" id="tm-gamma">--</span>
         </div>
-        <div class="risk-metric risk-metric-clickable" id="tm-theta-card" title="Daily decay by counterparty">
+        <div class="risk-metric" id="tm-theta-card">
           <span class="risk-label">&Theta; Theta</span>
           <span class="risk-value" id="tm-theta">--</span>
         </div>
@@ -277,28 +277,6 @@
           <span class="risk-value" id="tm-vega">--</span>
         </div>
       </div>
-    </section>
-
-    <!-- Daily decay (theta) by counterparty: same active trades and the same
-         theta x net qty as the Theta tile, so the total matches it. -->
-    <section class="card" id="tm-decay">
-      <details id="tm-decay-details" open>
-        <summary style="cursor:pointer"><h2 style="display:inline;font-size:1rem">Daily decay by counterparty
-          <small id="tm-decay-total" style="color:var(--muted);font-weight:normal"></small></h2></summary>
-        <div class="chain-wrapper" style="max-height:520px;margin-top:.5rem">
-          <table id="tm-decay-table">
-            <thead id="tm-decay-head"></thead>
-            <tbody id="tm-decay-body"><tr><td colspan="14" style="text-align:center;color:var(--muted)">Loading&hellip;</td></tr></tbody>
-          </table>
-        </div>
-        <div id="tm-decay-chart" style="height:260px;margin-top:.6rem"></div>
-        <p style="color:var(--muted);font-size:.72rem;margin:.4rem 0 0">Decay calendar: the time value each position loses in
-          each calendar month, at today's spot and vol (each position revalued at every month-end). Decay speeds up as expiry
-          nears and stops at expiry, so a month column is <i>not</i> today's rate &times; 30. <b>Today / day</b> is only the
-          current speed. <b>Total to expiry</b> = all the time value still to go. Bought legs cost (red), sold legs earn
-          (green). The chart shows the time value still to decay over time - the slope is the decay. Ticks here and in the
-          trades table are the same selection.</p>
-      </details>
     </section>
 
     <!-- Toolbar -->
@@ -4743,7 +4721,7 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=236"></script>
+<script src="/static/app.js?v=237"></script>
 <script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>
