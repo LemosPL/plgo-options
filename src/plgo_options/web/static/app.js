@@ -1508,6 +1508,70 @@ document.getElementById("btn-send-to-sb").addEventListener("click", () => {
   document.querySelector('[data-page="structurer"]').click();
   sbRenderLegs();
 });
+// Book Pricing's synthetic-forward legs (Synth Fwd (C/P)) as trades: each goes
+// to /api/forwards/as-options, the same booking as Trade Management's "Booked as
+// a call/put pair" - a call and a put at the leg's strike / expiry, zero
+// premium, carried as a forward with the leg's TP / SL.
+const PRICING_BOOK_CPTY_NAMES = { keyrock: "KeyRock", flowdesk: "Flowdesk", gsr: "GSR", wave: "Wave", g20: "G20",
+                                  falconx: "FalconX", galaxy: "Galaxy" };
+function pricingExpiryIso(code) {
+  const s = String(code || "").trim().toUpperCase();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = s.match(/^(\d{1,2})([A-Z]{3})(\d{2})$/);
+  if (!m) return null;
+  const mon = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"].indexOf(m[2]);
+  if (mon < 0) return null;
+  return `20${m[3]}-${String(mon + 1).padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+}
+document.getElementById("btn-pricing-book-synf")?.addEventListener("click", async () => {
+  const synf = pricingActiveLegs().filter(l => String(l.type || "").toUpperCase() === "SYNF");
+  if (!synf.length) {
+    alert("No synthetic forward to book: add one with the Synth Short Fwd / Synth Long Fwd template (or set a leg's type to Synth Fwd (C/P)) and tick it.");
+    return;
+  }
+  const globalCp = (document.getElementById("cpty-pricing-select") || {}).value || "";
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const orders = [];
+  for (const l of synf) {
+    const K = parseFloat(l.strike), qty = parseFloat(l.quantity);
+    if (!(K > 0) || !(qty > 0)) { alert("Each synthetic forward needs a strike (forward price) and a quantity."); return; }
+    const maturity = pricingExpiryIso(l.expiry);
+    if (!maturity) { alert(`Can't read the expiry "${l.expiry}" of the ${l.side} synthetic forward at ${K}.`); return; }
+    const st = pricingPerpStops(l);
+    if (st.err) { alert(st.err); return; }
+    const key = (l.counterparty || globalCp || "").toLowerCase();
+    let cp = PRICING_BOOK_CPTY_NAMES[key] || (CPTY_PRICING[key] && CPTY_PRICING[key].name) || "";
+    cp = (prompt(`Counterparty for the ${l.side.toUpperCase()} ${qty.toLocaleString()} ${currentAsset} synthetic forward @ ${K}:`, cp || "KeyRock") || "").trim();
+    if (!cp) return;
+    orders.push({ l, body: { asset: currentAsset, counterparty: cp, side: l.side, qty, strike: K,
+      trade_date: today, maturity_date: maturity, call_premium_usd: 0, put_premium_usd: 0,
+      take_profit: st.tp, stop_loss: st.sl, note: "booked from Pricing" } });
+  }
+  const lines = orders.map(({ body: b }) =>
+    `${b.side === "sell" ? "SELL call + BUY put" : "BUY call + SELL put"} ${b.qty.toLocaleString()} ${b.asset} @ ${b.strike}, ` +
+    `expiry ${b.maturity_date}, ${b.counterparty}` +
+    (b.take_profit ? `, TP ${b.take_profit}` : "") + (b.stop_loss ? `, SL ${b.stop_loss}` : ""));
+  if (!confirm(`Book ${orders.length} synthetic forward(s), zero premium, trade date ${today}?\n\n${lines.join("\n")}\n\n` +
+               `Each is carried as a forward (shown as its two option legs) on Trade Management and in the Portfolio P&L curves.`)) return;
+  const booked = [];
+  for (const { body } of orders) {
+    try {
+      const f = await post("/api/forwards/as-options", body);
+      booked.push(`#${f.id} ${f.side} ${Number(f.qty).toLocaleString()} @ ${f.forward_price}`);
+    } catch (e) {
+      alert(`Booked ${booked.length} of ${orders.length}. Failed on ${body.side} ${body.qty} @ ${body.strike}:\n${e.message}`);
+      break;
+    }
+  }
+  if (booked.length) {
+    if (typeof tmInvalidatePortfolio === "function") tmInvalidatePortfolio();
+    if (typeof fwReload === "function") fwReload();
+    if (typeof tmLoad === "function" && typeof tmLoaded !== "undefined" && tmLoaded) tmLoad();
+    if (booked.length === orders.length) alert(`Booked: ${booked.join("; ")}.`);
+  }
+});
+
 $btnLoad.addEventListener("click", loadChain);
 
 // Pricing-screen templates only. The Strategy Builder's buttons carry BOTH

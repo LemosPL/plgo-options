@@ -973,6 +973,8 @@
             <button id="btn-compute" class="btn-secondary" style="flex:1">Payoff at Expiry (manual premiums)</button>
             <button id="btn-load-chain" class="btn-secondary" disabled style="flex:1">Load Option Chain</button>
             <button id="btn-send-to-sb" class="btn-primary" style="flex:1;background:linear-gradient(135deg,#d2a8ff,#8b5cf6);border-color:#8b5cf6">Send to Strategy Builder</button>
+            <button id="btn-pricing-book-synf" class="btn-secondary" style="flex:1"
+                    title="Book the ticked Synth Fwd (C/P) legs as trades: each becomes its call and put (zero premium) at the leg's strike and expiry, carried as a forward with the leg's TP / SL - the same booking as Trade Management's 'Booked as a call/put pair'. It then shows on Trade Management, the Forwards Monitor and the Portfolio P&amp;L curves.">Book Synthetic Forward(s)</button>
           </div>
         </div>
       </section>
@@ -4726,7 +4728,7 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=240"></script>
+<script src="/static/app.js?v=241"></script>
 <script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>
