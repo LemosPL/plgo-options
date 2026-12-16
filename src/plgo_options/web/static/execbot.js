@@ -357,26 +357,52 @@
     return ok;
   }
 
+  // "Cheaper exchange": where the bot's Routing would take each leg now (the preview's route), and the batch's total
+  const VENUE_NAME = { deribit: "Deribit", okx: "OKX" };
+  function routeCell(l) {
+    const r = l.route;
+    if (!r) return `<td style="color:var(--muted)">${l.kind === "perp" ? "both perps" : "—"}</td>`;
+    if (r.only) return `<td style="text-align:left;color:var(--muted)" title="${esc(r.note)}">${VENUE_NAME[r.cheaper]} only</td>`;
+    if (!r.cheaper) return `<td style="color:var(--muted)" title="${esc(r.note || "")}">—</td>`;
+    const tip = [`Deribit: ${r.deribit != null ? usd(r.deribit) : "no touch"} a contract`,
+                 `OKX: ${r.okx != null ? usd(r.okx) : "no touch"} a contract`
+                   + (r.okx_hedge_adj_usd ? `, of which ${usd(r.okx_hedge_adj_usd)} for the hedge on OKX's perp` : ""),
+                 "cost at the touch over the spline's fair value, fee included", r.note].filter(Boolean).join("\n");
+    const save = r.saving_usd > 0 ? ` <span style="color:var(--green)">−${usd(r.saving_usd, 0)}</span>` : "";
+    return `<td style="text-align:left" title="${esc(tip)}">${VENUE_NAME[r.cheaper]}${save}</td>`;
+  }
+  function routingLine(r) {
+    if (!r) return "";
+    const gap = r.perp_gap_usd == null ? "a perp book is out: OKX compared without the hedge correction"
+      : `OKX perp ${r.perp_gap_usd >= 0 ? "+" : "−"}${usd(Math.abs(r.perp_gap_usd))} on Deribit's`;
+    return ` · cheaper now: ${r.to.okx} leg(s) on OKX, ${r.to.deribit} on Deribit`
+      + (r.one_venue ? ` (${r.one_venue} listed on one only)` : "")
+      + `, ${usd(r.saving_usd, 0)} less than as booked, at the touch · ${gap}`;
+  }
+
   async function reprice() {
     if (!review) return;
     $("xb-review").style.display = "";
-    $("xb-review-body").innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:1rem">
-      Reading the Deribit books and fitting the spline…</td></tr>`;
+    const p = params();
+    $("xb-r-route-th").style.display = p.route ? "" : "none";
+    const cols = p.route ? 10 : 9;
+    $("xb-review-body").innerHTML = `<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:1rem">
+      Reading the ${p.route ? "Deribit and OKX" : "Deribit"} books and fitting the spline…</td></tr>`;
     $("xb-review-skipped").innerHTML = "";
     $("xb-review-warn").innerHTML = "";
     $("xb-r-create").disabled = true;
-    const p = params();
     try {
       review.data = await api("POST", "/api/execution-bot/preview",
-        { trades: review.trades, asset: review.meta.asset || "ETH", start_vp: p.start_vp, hours: p.hours });
+        { trades: review.trades, asset: review.meta.asset || "ETH", start_vp: p.start_vp, hours: p.hours, route: p.route });
     } catch (e) {
-      $("xb-review-body").innerHTML = `<tr><td colspan="9" style="color:var(--red)">${esc(e.message)}</td></tr>`;
+      $("xb-review-body").innerHTML = `<tr><td colspan="${cols}" style="color:var(--red)">${esc(e.message)}</td></tr>`;
       return;
     }
     const { legs, skipped } = review.data;
     $("xb-review-warn").innerHTML = warnBox(review.data.warnings);
     $("xb-review-sub").textContent = `${review.meta.source || "Optimizer"} · ${review.trades.length} trade(s) in the solution · `
-      + `${legs.length} order(s)${legs.some((l) => l.venue === "okx") ? ` (${legs.filter((l) => l.venue === "okx").length} on OKX)` : ""} · priced ${when(review.data.asof)}`;
+      + `${legs.length} order(s)${legs.some((l) => l.venue === "okx") ? ` (${legs.filter((l) => l.venue === "okx").length} on OKX)` : ""} · priced ${when(review.data.asof)}`
+      + routingLine(review.data.routing);
     $("xb-review-body").innerHTML = legs.length ? legs.map((l, i) => `<tr>
         <td><input type="checkbox" class="xb-r-pick" data-i="${i}" ${l.note && l.note.startsWith("outside") ? "" : "checked"}></td>
         <td style="text-align:left" title="${esc(l.sources.join("\n"))}">${esc(l.instrument)}${venueTag(l)}</td>
@@ -385,8 +411,9 @@
         <td>${usd(l.fair_usd)}</td><td>${l.iv != null ? fmt(l.iv, 1) + "%" : "—"}</td>
         <td>${usd(l.best_cost_usd)} <span style="color:var(--muted)">(${l.kind === "perp" ? fmt(l.best_cost_bps, 1) + " bps" : fmt(l.best_cost_vp, 2) + " vp"})</span></td>
         <td>${l.now_qty ? (l.kind === "perp" ? fmt(l.now_qty, 2) : fq(l.now_qty)) : "—"}</td>
+        ${p.route ? routeCell(l) : ""}
         <td style="text-align:left;color:var(--muted)">${esc(l.note || "")}</td></tr>`).join("")
-      : `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:1rem">No trade in this solution can go to Deribit or OKX.</td></tr>`;
+      : `<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:1rem">No trade in this solution can go to Deribit or OKX.</td></tr>`;
     $("xb-review-skipped").innerHTML = skipped.length
       ? `<div style="font-weight:600;margin-bottom:.25rem">Not sent (${skipped.length})</div>`
         + skipped.map((s) => `<div>${esc(s.trade)} — <span style="color:var(--muted)">${esc(s.reason)}</span></div>`).join("")
@@ -832,6 +859,7 @@
   $("xb-new-btn")?.addEventListener("click", () => { deadlineHint("xb-n-hours"); if ($("xb-new").style.display === "none") pickersLoad(); $("xb-new").style.display = $("xb-new").style.display === "none" ? "" : "none"; });
   $("xb-n-submit")?.addEventListener("click", createManual);
   $("xb-r-reprice")?.addEventListener("click", reprice);
+  $("xb-r-route")?.addEventListener("change", reprice);   // the column of the cheaper exchange comes and goes with it
   $("xb-r-create")?.addEventListener("click", createFromReview);
   $("xb-r-discard")?.addEventListener("click", () => { review = null; $("xb-review").style.display = "none"; });
   $("xb-q-go")?.addEventListener("click", rfqPreview);

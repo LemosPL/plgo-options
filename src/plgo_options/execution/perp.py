@@ -28,6 +28,7 @@ caps (contracts, premium) do not apply to it.
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -53,10 +54,19 @@ PerpFn = Callable[[], Awaitable[dict[str, Any]]]
 VENUES = {"deribit": "Deribit", "okx": "OKX"}
 
 
+RATE_LIMIT_WAITS = (0.5, 1.0)   # seconds before each retry of a 429
+
+
 async def production_book() -> dict[str, Any]:
-    """ETH-PERPETUAL's top of book on production: best_bid_price, best_ask_price, their amounts, mark, index."""
+    """ETH-PERPETUAL's top of book on production: best_bid_price, best_ask_price, their amounts, mark, index.
+    Read right after the option books, it can meet Deribit's public rate limit (a 429; 16 Dec 2026: the
+    review's routed prices and the bot's hedge correction then went without it): retried after a short wait."""
     async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.get(f"{API}/get_order_book", params={"instrument_name": INSTRUMENT, "depth": 1})
+        for wait in (*RATE_LIMIT_WAITS, None):
+            r = await c.get(f"{API}/get_order_book", params={"instrument_name": INSTRUMENT, "depth": 1})
+            if r.status_code != 429 or wait is None:
+                break
+            await asyncio.sleep(wait)
         r.raise_for_status()
     return r.json()["result"]
 

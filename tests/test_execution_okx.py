@@ -523,3 +523,81 @@ def test_okx_live_orders_create_on_the_okx_production_account_once_switched_on(t
         await store.set_halt("okx_live", "test", NOW)
         assert "okx_live" not in (await routes.clear_halt("okx_live"))["halts"]
     run(body)
+
+
+def _routed_preview(monkeypatch, okx_shift: float, okx_perp_mid: float, okx_lists=True):
+    from plgo_options.execution import from_optimizer
+    monkeypatch.setattr(from_optimizer.time, "time", lambda: NOW)
+    trades = [{"counterparty": "Deribit", "opt": "C", "strike": 2400, "expiry": "2026-12-25", "qty": 40, "side": "Buy"}]
+
+    async def listed(_):
+        return {NAME}
+
+    async def okx_listed(_):
+        return {NAME} if okx_lists else set()
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(4.0)}                              # Deribit's ask: $4 over fair
+
+    async def okx_books(names):
+        return {NAME: _okx_book(okx_shift)}
+
+    def perp_book(mid):
+        async def f():
+            return {"best_bid_price": mid - 0.25, "best_ask_price": mid + 0.25}
+        return f
+
+    return asyncio.run(from_optimizer.preview(trades, listed_fn=listed, books_fn=books, okx_listed_fn=okx_listed,
+                                              okx_books_fn=okx_books, perp_fn=perp_book(2300.0),
+                                              okx_perp_fn=perp_book(okx_perp_mid), route=True))
+
+
+def test_routed_review_prices_each_leg_on_both_exchanges_with_the_hedge(monkeypatch):
+    out = _routed_preview(monkeypatch, okx_shift=-3.0, okx_perp_mid=2300.0)    # perps level: no correction
+    (leg,) = out["legs"]
+    r = leg["route"]
+    assert leg["venue"] == "deribit" and r["deribit"] == leg["best_cost_usd"]
+    assert r["okx_hedge_adj_usd"] == 0 and r["cheaper"] == "okx"
+    assert r["saving_usd"] == pytest.approx(40 * (r["deribit"] - r["okx"]), abs=0.01) and r["saving_usd"] > 0
+    assert out["routing"] == {"to": {"deribit": 0, "okx": 1}, "compared": 1, "one_venue": 0,
+                              "saving_usd": r["saving_usd"], "perp_gap_usd": 0.0}
+
+
+def test_routed_review_the_hedge_can_send_a_leg_back_to_deribit(monkeypatch):
+    raw = _routed_preview(monkeypatch, okx_shift=7.0, okx_perp_mid=2300.0)["legs"][0]["route"]
+    assert raw["cheaper"] == "okx" and 0 < raw["deribit"] - raw["okx"] < 2   # OKX $1 cheaper at the touch
+    out = _routed_preview(monkeypatch, okx_shift=7.0, okx_perp_mid=2290.0)    # OKX's perp $10 lower
+    leg = out["legs"][0]
+    r = leg["route"]
+    assert r["okx_hedge_adj_usd"] == pytest.approx(10 * leg["delta"], abs=0.01)  # a call bought, its hedge sold lower
+    assert r["cheaper"] == "deribit" and r["saving_usd"] == 0
+    assert out["routing"]["perp_gap_usd"] == -10.0
+
+
+def test_routed_review_a_leg_okx_does_not_list_stays_on_deribit(monkeypatch):
+    out = _routed_preview(monkeypatch, okx_shift=-3.0, okx_perp_mid=2300.0, okx_lists=False)
+    r = out["legs"][0]["route"]
+    assert r["cheaper"] == "deribit" and r["only"] and "not listed on OKX" in r["note"]
+    assert out["routing"]["one_venue"] == 1 and out["routing"]["compared"] == 0
+
+
+def test_deribits_perp_book_is_retried_after_a_rate_limit(monkeypatch):
+    import httpx
+
+    from plgo_options.execution import perp
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if len(calls) < 3:
+            return httpx.Response(429, json={"error": "too many requests"})
+        return httpx.Response(200, json={"result": {"best_bid_price": 2300.0, "best_ask_price": 2300.5}})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(perp.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(perp, "RATE_LIMIT_WAITS", (0.0, 0.0))
+    assert asyncio.run(perp.production_book())["best_ask_price"] == 2300.5 and len(calls) == 3
+    calls.clear()
+    monkeypatch.setattr(perp, "RATE_LIMIT_WAITS", (0.0,))
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(perp.production_book())                     # still limited after its retries: the caller decides

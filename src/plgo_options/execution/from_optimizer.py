@@ -21,6 +21,12 @@ in USD and vol points, and the starting threshold. It warns when the batch, perp
 included, leaves more than DELTA_WARN_USD of delta unhedged (the optimizer only adds a
 perp when its Delta rehedge box is ticked; 1 Dec 2026: a 500 x 500 risk reversal came
 with none, ~+420 ETH).
+
+With ``route`` (the review's "Cheaper exchange"), each option leg is also priced on the other
+exchange when it lists the leg, as the bot's Routing compares them: the touch's cost, fee included,
+and on OKX the hedge's correction (bot.hedge_adj_usd: delta x the gap between the two perps' mids).
+``route`` on the leg says which is cheaper now and by how much over the leg's quantity; ``routing``
+sums the batch: what it saves at the touch against sending each leg to the exchange it was booked with.
 """
 
 from __future__ import annotations
@@ -59,6 +65,7 @@ def expiry_code(t: dict) -> str | None:
 
 
 VENUES = {"deribit": "Deribit", "okx": "OKX"}
+OTHER = {"deribit": "okx", "okx": "deribit"}
 
 
 def deribit_legs(trades: list[dict], asset: str = "ETH") -> tuple[list[dict], list[dict]]:
@@ -145,17 +152,19 @@ async def _listed(asset: str) -> set[str]:
 async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5, hours: float = 12.0,
                   listed_fn=_listed, books_fn=None, perp_fn=None,
                   okx_listed_fn=okx_market.listed, okx_books_fn=okx_market.books,
-                  okx_perp_fn=okx_market.perp_book) -> dict[str, Any]:
+                  okx_perp_fn=okx_market.perp_book, route: bool = False) -> dict[str, Any]:
     """exchange_legs plus, per leg, what the bot would see now. The books are read as the bot reads
     them (``preview_books``): one book summary for the smile, the legs' own books for their sizes. An
-    OKX leg is priced as the bot prices it: Deribit's spline and index, OKX's book."""
+    OKX leg is priced as the bot prices it: Deribit's spline and index, OKX's book. ``route``: each
+    option leg priced on the other exchange too (the module's docstring)."""
     legs, skipped = exchange_legs(trades, asset)
     hedges = [x for x in legs if x.get("kind") == "perp"]
     perp_fn = perp_fn or perp.production_book
     legs = [x for x in legs if x.get("kind") != "perp"]
     now = time.time()
-    names = {"deribit": await listed_fn(asset) if any(x["venue"] == "deribit" for x in legs) else set(),
-             "okx": await okx_listed_fn(asset) if any(x["venue"] == "okx" for x in legs) else set()}
+    on = lambda v: bool(legs) and (route or any(x["venue"] == v for x in legs))  # noqa: E731
+    names = {"deribit": await listed_fn(asset) if on("deribit") else set(),
+             "okx": await okx_listed_fn(asset) if on("okx") else set()}
     ok = []
     for leg in legs:
         if leg["instrument"] not in names[leg["venue"]]:
@@ -170,13 +179,18 @@ async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5,
                             "reason": f"{leg['instrument']} expires within the {hours:g} h deadline"})
             continue
         ok.append(leg)
+    # route: the same leg on the other exchange, when it lists it
+    alts = {i: {k: leg[k] for k in ("instrument", "side", "qty")} | {"venue": OTHER[leg["venue"]]}
+            for i, leg in enumerate(ok) if route and leg["instrument"] in names[OTHER[leg["venue"]]]}
     fits: dict[str, tuple] = {}
     if ok:
+        every = ok + list(alts.values())
         books = await (books_fn or preview_books)(sorted({x["instrument"].split("-")[1] for x in ok}),
-                                                  sorted({x["instrument"] for x in ok}))
-        on_okx = sorted({x["instrument"] for x in ok if x["venue"] == "okx"})
+                                                  sorted({x["instrument"] for x in every if x["venue"] == "deribit"}
+                                                         | {x["instrument"] for x in ok}))
+        on_okx = sorted({x["instrument"] for x in every if x["venue"] == "okx"})
         okx_books = await okx_books_fn(on_okx) if on_okx else {}
-        for leg in ok:
+        for leg in every:
             expiry_books = books.get(leg["instrument"].split("-")[1], [])
             leg.update(_price_now(leg, expiry_books, now, start_vp, fits,
                                   _okx_book(leg["instrument"], expiry_books, okx_books) if leg["venue"] == "okx" else None))
@@ -189,7 +203,59 @@ async def preview(trades: list[dict], asset: str = "ETH", start_vp: float = 0.5,
                                  any(x["venue"] == h["venue"] for x in ok)))
     if w := delta_warning(ok, hedges):
         warnings.append(w)
-    return {"legs": ok + hedges, "skipped": skipped, "asof": now, "warnings": warnings}
+    out = {"legs": ok + hedges, "skipped": skipped, "asof": now, "warnings": warnings}
+    if route:
+        mids = await _perp_mids(perp_fn, okx_perp_fn)
+        for i, leg in enumerate(ok):
+            leg["route"] = _route_now(leg, alts.get(i), mids)
+        out["routing"] = routing_summary(ok, mids)
+    return out
+
+
+async def _perp_mids(*fns) -> dict[str, float]:
+    """Deribit's and OKX's perp mids, read at once, as the bot reads them for Routing (bot._perp_mids);
+    a venue whose book is out is left out."""
+    import asyncio
+    books = await asyncio.gather(*(f() for f in fns), return_exceptions=True)
+    return {v: (b["best_bid_price"] + b["best_ask_price"]) / 2 for v, b in zip(("deribit", "okx"), books)
+            if isinstance(b, dict) and b.get("best_bid_price") and b.get("best_ask_price")}
+
+
+def _route_now(leg: dict, alt: dict | None, mids: dict[str, float]) -> dict:
+    """Which exchange the bot's Routing would take ``leg`` on now: each one's cost at the touch per
+    contract, fee included, OKX's with the hedge's correction (bot.hedge_adj_usd); ``saving_usd``, over
+    the leg's quantity, against the exchange it was booked with."""
+    venue = leg["venue"]
+    if alt is None:
+        return {"cheaper": venue, "only": True, "note": f"not listed on {VENUES[OTHER[venue]]}: {VENUES[venue]} only"}
+    cost = {venue: leg.get("best_cost_usd"), alt["venue"]: alt.get("best_cost_usd")}
+    adj, notes = None, []
+    if {"deribit", "okx"} <= set(mids) and leg.get("delta") is not None:
+        gap = mids["okx"] - mids["deribit"]
+        adj = round(-leg["delta"] * gap if leg["side"] == "buy" else leg["delta"] * gap, 2)
+    elif cost["okx"] is not None:
+        notes.append("OKX's without the hedge correction: a perp book is out")
+    if cost["okx"] is not None and adj:
+        cost["okx"] = round(cost["okx"] + adj, 2)
+    if alt.get("note"):
+        notes.append(f"{VENUES[alt['venue']]}: {alt['note']}")
+    priced = {v: c for v, c in cost.items() if c is not None}
+    if not priced:
+        return {"cheaper": None, **cost, "okx_hedge_adj_usd": adj, "note": "; ".join(notes + ["no touch on either"])}
+    cheaper = min(priced, key=priced.get)
+    saving = round(leg["qty"] * (priced[venue] - priced[cheaper]), 2) if venue in priced else None
+    return {"cheaper": cheaper, **cost, "okx_hedge_adj_usd": adj, "saving_usd": saving, "note": "; ".join(notes)}
+
+
+def routing_summary(legs: list[dict], mids: dict[str, float]) -> dict:
+    """The batch's routing now: legs per cheaper exchange and what that saves at the touch, against each leg
+    on the exchange it was booked with, over the legs priced on both."""
+    r = [x["route"] for x in legs if x.get("route")]
+    both = [x for x in r if x.get("saving_usd") is not None and x.get("deribit") is not None and x.get("okx") is not None]
+    return {"to": {v: sum(x.get("cheaper") == v for x in r) for v in VENUES},
+            "compared": len(both), "one_venue": sum(bool(x.get("only")) for x in r),
+            "saving_usd": round(sum(x["saving_usd"] for x in both), 2),
+            "perp_gap_usd": round(mids["okx"] - mids["deribit"], 2) if {"deribit", "okx"} <= set(mids) else None}
 
 
 def delta_warning(options: list[dict], hedges: list[dict]) -> dict | None:

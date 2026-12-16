@@ -390,6 +390,7 @@ class PreviewReq(BaseModel):
     asset: str = "ETH"
     start_vp: float = 0.5
     hours: float = 6.0
+    route: bool = False   # "Cheaper exchange": each leg priced on both exchanges
 
 
 @router.post("/preview")
@@ -397,7 +398,7 @@ async def preview(req: PreviewReq):
     if req.asset != "ETH":
         raise HTTPException(400, f"the execution bot trades Deribit ETH options only, not {req.asset}")
     try:
-        return await from_optimizer.preview(req.trades, req.asset, req.start_vp, req.hours)
+        return await from_optimizer.preview(req.trades, req.asset, req.start_vp, req.hours, route=req.route)
     except RateLimited:
         raise HTTPException(503, RATE_LIMITED)
     except httpx.HTTPError as e:
