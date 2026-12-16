@@ -22,6 +22,7 @@ exchange venue (Binance Futures) is exchange margin and nets against nothing.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime
 
@@ -306,8 +307,7 @@ async def collateral_summary(asset: str = "all"):
     # Always fetch both books for display-name stability (case differences across
     # ETH "FlowDesk" vs FIL "Flowdesk"). The asset filter only controls which
     # rows we *return*, not which we look up names from.
-    eth_data = await _gather_portfolio("ETH")
-    fil_data = await _gather_portfolio("FIL")
+    eth_data, fil_data = await asyncio.gather(_gather_portfolio("ETH"), _gather_portfolio("FIL"))
 
     if want_eth and want_fil and not eth_data and not fil_data:
         raise HTTPException(status_code=404, detail="No trades found for either asset")
@@ -800,8 +800,9 @@ async def _liability_by_cp(fwd_mtm: dict | None = None) -> tuple[dict[str, dict[
     net_mtm: dict[str, float] = {}
     fwd_mtm = {} if fwd_mtm is None else fwd_mtm
     fwd_mtm.clear()
-    for book in COLLATERAL_BOOKS:
-        port = await _gather_portfolio(book)
+    # Both books at once: each is a full /pnl (market data + pricing).
+    ports = await asyncio.gather(*[_gather_portfolio(b) for b in COLLATERAL_BOOKS])
+    for book, port in zip(COLLATERAL_BOOKS, ports):
         # Forwards: on the collateral side (PnL - Trades), not in the liability.
         fwd_mtm[book] = _otc_forwards(port)
         for k, v in _net_mtm_by_cp(port, include_forwards=False).items():

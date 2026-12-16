@@ -22,6 +22,37 @@ def _451(_asset=None, *a, **k):
                                 response=httpx.Response(451, request=req))
 
 
+@pytest.fixture(autouse=True)
+def _no_blocked_venues():
+    """A 451 in one test must not leave its venue skipped in the next."""
+    perp_feed._blocked_until.clear()
+    yield
+    perp_feed._blocked_until.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_venue_that_refuses_us_is_skipped_for_a_while(venues):
+    """Binance 451 / Bybit 403 from Cloud Run: asked once, then skipped, so a
+    Portfolio P&L load doesn't pay their round trips every time."""
+    calls = []
+
+    def refusing(name, status):
+        async def fn(asset):
+            calls.append(name)
+            req = httpx.Request("GET", f"https://{name}.example")
+            raise httpx.HTTPStatusError(str(status), request=req, response=httpx.Response(status, request=req))
+        return fn
+
+    async def okx(asset):
+        calls.append("okx")
+        return _mark(2500.0)
+
+    venues[:] = [("binance", refusing("binance", 451)), ("bybit", refusing("bybit", 403)), ("okx", okx)]
+    assert (await perp_feed.get_mark_with_venue("ETH")).venue == "okx"
+    assert (await perp_feed.get_mark_with_venue("ETH")).venue == "okx"
+    assert calls == ["binance", "bybit", "okx", "okx"]
+
+
 @pytest.fixture
 def venues(monkeypatch):
     """Let a test set the chain without leaking into the next one."""

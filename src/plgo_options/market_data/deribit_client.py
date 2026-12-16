@@ -17,6 +17,9 @@ from plgo_options.market_data.schemas import OptionTicker, PerpetualTicker
 # Simple TTL cache for expensive Deribit calls
 # ---------------------------------------------------------------------------
 _cache: dict[str, tuple[float, Any]] = {}  # key → (expiry_ts, data)
+# Instruments Deribit answered 400 for (not listed: OTC strikes / dates) → until.
+_unlisted: dict[str, float] = {}
+UNLISTED_TTL_SECONDS = 1800
 _cache_lock = asyncio.Lock() if hasattr(asyncio, "Lock") else None
 
 CACHE_TTL_SECONDS = 10  # cache responses for 10 seconds
@@ -322,11 +325,21 @@ class DeribitClient:
         """
         sem = asyncio.Semaphore(concurrency)
         results: dict[str, OptionTicker | None] = {}
+        now = time.monotonic()
 
         async def _fetch_one(name: str) -> None:
+            # An OTC strike/expiry Deribit doesn't list answers 400 every time:
+            # remember it for a while rather than asking again on every load.
+            if _unlisted.get(name, 0.0) > now:
+                results[name] = None
+                return
             async with sem:
                 try:
                     results[name] = await self.get_option_ticker(name)
+                except httpx.HTTPStatusError as e:
+                    if e.response.status_code == 400:
+                        _unlisted[name] = time.monotonic() + UNLISTED_TTL_SECONDS
+                    results[name] = None
                 except Exception:
                     results[name] = None
 

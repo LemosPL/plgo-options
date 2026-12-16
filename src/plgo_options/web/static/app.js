@@ -4275,6 +4275,13 @@ async function loadPortfolio() {
   // expired included, so the banner below can explain the book on screen.
   let expiredFallback = false;
 
+  // The collateral overlay's data is fetched alongside /pnl, not after it:
+  // waiting for one and then the other doubled the time to the first chart.
+  const collateralMapP = get("/api/collateral/map").catch(e => {
+    console.warn("Collateral map unavailable for overlay:", e);
+    return null;
+  });
+
   try {
     try {
       pfData = await get(`/api/portfolio/pnl?asset=${currentAsset}&include_expired=${includeExpired}`);
@@ -4296,12 +4303,7 @@ async function loadPortfolio() {
     // Posted-collateral overlay data — sourced from the Collateral Map
     // (counterparty_collateral), the same table the Collateral tab edits.
     // Best-effort: a failure here must not break the P&L page.
-    try {
-      pfCollateralMap = await get("/api/collateral/map");
-    } catch (e) {
-      console.warn("Collateral map unavailable for overlay:", e);
-      pfCollateralMap = null;
-    }
+    pfCollateralMap = await collateralMapP;
 
     // Default: expired → Old only, active → both Old AND New. Forward rows
     // (always live) default like an active leg.

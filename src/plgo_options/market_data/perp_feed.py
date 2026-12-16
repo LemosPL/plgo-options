@@ -50,6 +50,26 @@ def _okx_inst(asset: str) -> str:
     return f"{(asset or '').strip().upper()}-USDT-SWAP"
 
 
+# Venues that refused us on legal / access grounds (Binance 451, Bybit 403 from
+# Cloud Run) are skipped for an hour instead of being asked again on every
+# call: each refusal cost a round trip on every Portfolio P&L load. A laptop
+# that can reach them never gets a 451/403, so it keeps using them.
+BLOCKED_STATUSES = (451, 403)
+BLOCK_SECONDS = 3600.0
+_blocked_until: dict[str, float] = {}
+
+
+def _skip(name: str) -> bool:
+    import time
+    return _blocked_until.get(name, 0.0) > time.monotonic()
+
+
+def _note_failure(name: str, e: Exception) -> None:
+    import time
+    if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in BLOCKED_STATUSES:
+        _blocked_until[name] = time.monotonic() + BLOCK_SECONDS
+
+
 @dataclass
 class VenueMark:
     """A PerpMark plus which venue answered, so callers can label it."""
@@ -114,9 +134,13 @@ async def get_mark_with_venue(asset: str) -> VenueMark:
     """First venue that answers. Raises only if every one of them failed."""
     errors = []
     for name, fn in MARK_VENUES:
+        if _skip(name):
+            errors.append(f"{name}: blocked (skipped)")
+            continue
         try:
             return VenueMark(mark=await fn(asset), venue=name)
         except Exception as e:                       # noqa: BLE001 - try the next venue
+            _note_failure(name, e)
             detail = f"{type(e).__name__}"
             if isinstance(e, httpx.HTTPStatusError):
                 detail += f" {e.response.status_code}"
@@ -261,9 +285,13 @@ async def get_funding_history(asset: str, start_ms: int | None = None,
     """Settled funding events, oldest first, from the first venue that answers."""
     errors = []
     for name, fn in HISTORY_VENUES:
+        if _skip(name):
+            errors.append(f"{name}: blocked (skipped)")
+            continue
         try:
             return await fn(asset, start_ms, end_ms, limit)
         except Exception as e:                       # noqa: BLE001 - try the next venue
+            _note_failure(name, e)
             detail = f"{type(e).__name__}"
             if isinstance(e, httpx.HTTPStatusError):
                 detail += f" {e.response.status_code}"

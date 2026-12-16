@@ -46,11 +46,30 @@ class PerpTradeIn(BaseModel):
     note: str = ""
 
 
+_MARKET_TTL = 60.0
+_market_cache: dict[str, tuple[float, dict]] = {}
+
+
 async def _market(asset: str) -> dict:
     """Live mark and trailing funding for ``asset`` — one fetch, shared by every
     venue's summary. The hedge's funding is priced off the exchange perp's rate
     whatever the venue: OTC counterparties quote perps off that same rate, and
-    there is no per-counterparty feed to read instead."""
+    there is no per-counterparty feed to read instead.
+
+    Kept for a minute: every /pnl (and the collateral map, which runs /pnl per
+    asset) asks for it, and a fresh fetch is several round trips to venues."""
+    import time
+    key = (asset or "").strip().upper()
+    hit = _market_cache.get(key)
+    if hit and hit[0] > time.monotonic():
+        return dict(hit[1])
+    out = await _market_fetch(asset)
+    if not out["market_error"]:
+        _market_cache[key] = (time.monotonic() + _MARKET_TTL, dict(out))
+    return out
+
+
+async def _market_fetch(asset: str) -> dict:
     out = {"mark": None, "mark_venue": None, "mark_price": 0.0,
            "funding_apr_pct": None, "interval_hours": None, "market_error": None}
     try:
