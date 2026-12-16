@@ -21,7 +21,8 @@ Deribit's underlying_price.
 
 Each load also keeps the venue's listing, every option it has (quoted or not), so the
 optimizer offers a venue only the expiries and strikes it lists (``listed``): OKX's grid is
-coarser than Deribit's, whose vol surface the candidate strikes come from.
+coarser than Deribit's, whose vol surface the candidate strikes come from, and the strikes it
+lists that the surface lacks are added for it alone (``listed_strikes``).
 """
 
 from __future__ import annotations
@@ -116,6 +117,16 @@ def listed(venue: str, asset: str, expiry: date, strike: float, opt: str, today:
     if not names or _LOADED_ON.get(key) != today:
         return None
     return (expiry, float(strike), opt) in names
+
+
+def listed_strikes(venue: str, asset: str, expiry: date, today: date) -> set[float] | None:
+    """Every strike ``venue`` lists at ``expiry`` (calls or puts), from its listing loaded on
+    ``today``; None when no listing of that day is held."""
+    key = (str(venue).strip().lower(), asset.upper())
+    names = _LISTED.get(key)
+    if not names or _LOADED_ON.get(key) != today:
+        return None
+    return {k for e, k, _ in names if e == expiry}
 
 
 OKX_API = "https://www.okx.com/api/v5"

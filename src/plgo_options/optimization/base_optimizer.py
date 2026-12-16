@@ -31,7 +31,7 @@ from .option_smile import OptionSmile
 from .snapshot import load_snapshot_dict
 from .optimizer_utils import expiry_sort_key, safe_num
 from ..pricing.cpty_pricing import resolve_price as resolve_cpty_price
-from ..pricing.exchange_quotes import listed as venue_lists
+from ..pricing.exchange_quotes import listed as venue_lists, listed_strikes
 
 #from .portfolio import load_positions
 
@@ -208,6 +208,9 @@ class BaseOptimizer:
         # offered only the options it lists: the strikes below are the vol surface's (Deribit's),
         # and OKX lists fewer. A venue with no listing of today (an OTC counterparty, a replay)
         # is offered every strike, as before. Held options are added below whatever the listing.
+        # The other way round, a strike an exchange lists and the surface lacks (OKX's 25-wide
+        # weekly strikes, some far wings) is offered to that exchange alone, at the surface's vol
+        # interpolated there (its mid; exchange_book prices it off the venue's own quotes).
         unlisted: dict[str, int] = defaultdict(int)
         today = self.today.date() if isinstance(self.today, datetime) else self.today
 
@@ -229,10 +232,19 @@ class BaseOptimizer:
                 if cone_strike_bounds else (strike_lo, strike_hi)
             )
 
-            for strike, iv_pct in zip(strikes, ivs):
+            # (strike, vol, None) from the surface; (strike, vol, venues) for one only some venues list
+            rows = [(float(k), iv / 100.0, None) for k, iv in zip(strikes, ivs)]
+            only: dict[float, list[str]] = defaultdict(list)
+            on_surface = {float(k) for k in strikes}
+            for counterparty in counterparties:
+                for k in (listed_strikes(counterparty, self.asset, expiry_day, today) or set()) - on_surface:
+                    only[k].append(counterparty)
+            maturity = datetime.strptime(expiry_code, "%d%b%y")
+            rows += [(k, option_smile.compute_vol(maturity, k), cps) for k, cps in sorted(only.items())]
+
+            for strike, sigma, venues in rows:
                 if strike < exp_strike_lo or strike > exp_strike_hi:
                     continue
-                sigma = iv_pct / 100.0
                 if sigma <= 0 or strike <= 0:
                     continue
 
@@ -250,8 +262,11 @@ class BaseOptimizer:
                             # still holds a hedge there; perp candidates are added
                             # separately below.
                             continue
+                        if venues is not None and counterparty not in venues:
+                            continue
                         if venue_lists(counterparty, self.asset, expiry_day, strike, opt, today) is False:
-                            unlisted[counterparty] += 1
+                            if venues is None:
+                                unlisted[counterparty] += 1
                             continue
                         c = self.create_candidate(S, strike, 0., sigma, opt, expiry_code, expiry_date, dte, counterparty)
                         candidates.append(c)

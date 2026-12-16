@@ -56,3 +56,18 @@ def test_an_okx_expiry_it_does_not_list_gets_no_okx_legs(monkeypatch):
     monkeypatch.setitem(exchange_quotes._LOADED_ON, ("okx", "ETH"), date.today())
     cands = _optimizer()._build_candidates(counterparties=["OKX"])
     assert [c for c in cands if c.opt in ("C", "P")] == []
+
+
+def test_a_strike_only_okx_lists_is_offered_to_okx_alone_at_the_surfaces_vol(monkeypatch):
+    opt = _optimizer()
+    opt.vol_surface[0]["ivs"] = [74.0, 72.0, 70.0, 72.0, 74.0]
+    listed_okx = {(EXPIRY, 1625.0, "C"), (EXPIRY, 1575.0, "P"), (EXPIRY, 1600.0, "C"),
+                  (EXPIRY, 9000.0, "C")}                       # 9000: beyond 4x spot, left out
+    monkeypatch.setitem(exchange_quotes._LISTED, ("okx", "ETH"), listed_okx)
+    monkeypatch.setitem(exchange_quotes._LOADED_ON, ("okx", "ETH"), date.today())
+    monkeypatch.delitem(exchange_quotes._LISTED, ("deribit", "ETH"), raising=False)
+    cands = opt._build_candidates(counterparties=["Deribit", "OKX"])
+    okx = {(c.strike, c.opt): c for c in cands if c.counterparty == "OKX" and c.opt != "F"}
+    assert sorted(okx) == [(1575.0, "P"), (1600.0, "C"), (1625.0, "C")]   # 1625 put not listed
+    assert 70.0 < okx[(1625.0, "C")].iv_pct < 72.0 and 70.0 < okx[(1575.0, "P")].iv_pct < 72.0
+    assert not [c for c in cands if c.counterparty == "Deribit" and c.strike in (1575.0, 1625.0)]
