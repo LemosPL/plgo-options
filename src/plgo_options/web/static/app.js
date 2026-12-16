@@ -1495,14 +1495,11 @@ document.getElementById("btn-send-to-sb").addEventListener("click", () => {
   const legs = pricingActiveLegs();
   if (legs.length === 0) { alert(legsAllOff() ? "Every leg is unticked: tick the ones to send." : "No legs to send — add legs first."); return; }
   for (const l of legs) {
-    if (l.type === "SYNF") {
-      // The Strategy Builder has no synthetic forward: send its two options.
-      const K = parseFloat(l.strike) || 0, q = parseFloat(l.quantity) || 1000, other = l.side === "buy" ? "sell" : "buy";
-      sbAddLeg(l.side, "C", K, q, l.expiry || "");
-      sbAddLeg(other, "P", K, q, l.expiry || "");
-      continue;
-    }
     sbAddLeg(l.side, l.type, parseFloat(l.strike) || 0, parseFloat(l.quantity) || 1000, l.expiry || "");
+    // Perps and synthetic forwards keep their TP / SL.
+    if (l.type === "PERP" || l.type === "SYNF") {
+      Object.assign(sbLegs[sbLegs.length - 1], { tp: l.tp || "", sl: l.sl || "" });
+    }
   }
   // Switch to Strategy Builder tab
   document.querySelector('[data-page="structurer"]').click();
@@ -8807,12 +8804,15 @@ async function sbInit() {
 }
 
 function sbPopulate() {
-  const cptys = [...new Set(pfData.positions.map(p => p.counterparty))].sort();
+  // The book's open forwards (incl. synthetics converted to forwards) are part
+  // of the SB book too: linear rows next to the options (see sbExtra).
+  sbExtra = ((pfData && pfData.forward_positions) || []).map(f => ({ ...f, is_linear: true }));
+  const cptys = [...new Set(sbPositions().map(p => p.counterparty))].sort();
   const $cpF = document.getElementById("sb-filter-counterparty");
   $cpF.innerHTML = '<option value="">All</option>';
   cptys.forEach(c => { const o = document.createElement("option"); o.value = c; o.textContent = c; $cpF.appendChild(o); });
 
-  const expiries = [...new Set(pfData.positions.map(p => p.expiry.split("T")[0]))].sort();
+  const expiries = [...new Set(sbPositions().map(p => String(p.expiry || "").split("T")[0]).filter(Boolean))].sort();
   const $expF = document.getElementById("sb-filter-expiry");
   $expF.innerHTML = '<option value="">All</option>';
   expiries.forEach(e => { const o = document.createElement("option"); o.value = e; o.textContent = e; $expF.appendChild(o); });
@@ -8828,12 +8828,12 @@ function sbPopulate() {
   if (smiles.length > 0) $targetExp.value = smiles[0].expiry_code;
 
   sbSelected = new Set();
-  sbIncluded = new Set(pfData.positions.map(p => p.id));
+  sbIncluded = new Set(sbPositions().map(p => p.id));
   sbLastResults = null;
   sbStructureCurves = null;
   sbLegsPriced = [];
   sbRemovedPositions = [];
-  sbOriginalPositionIds = new Set(pfData.positions.map(p => p.id));
+  sbOriginalPositionIds = new Set(sbPositions().map(p => p.id));
   sbRenderTable();
   sbRenderLegs();
   sbDrawStructureChart();
@@ -8849,9 +8849,9 @@ function sbGetFilteredPositions() {
   const fExpiry = document.getElementById("sb-filter-expiry").value;
   const fType = document.getElementById("sb-filter-type").value;
   const fSide = document.getElementById("sb-filter-side").value;
-  let list = [...pfData.positions];
+  let list = sbPositions();
   if (fCpty) list = list.filter(p => p.counterparty === fCpty);
-  if (fExpiry) list = list.filter(p => p.expiry.split("T")[0] === fExpiry);
+  if (fExpiry) list = list.filter(p => String(p.expiry || "").split("T")[0] === fExpiry);
   if (fType) list = list.filter(p => p.opt === fType);
   if (fSide) list = list.filter(p => p.side === fSide);
   if (sbSortStack.length > 0) {
@@ -8902,6 +8902,33 @@ function sbRenderTable() {
     const checked = sbSelected.has(pos.id);
     const typeColor = pos.opt === "C" ? "var(--green)" : "var(--red)";
     const sideClass = pos.side === "Long" ? "qty-long" : "qty-short";
+    if (sbIsLinear(pos.opt)) {
+      // Perp / forward / synthetic forward: linear, nothing to roll - shown
+      // with its TP / SL, included / removed like any other row.
+      const lvl = [pos.take_profit ? `TP ${fmtNum(pos.take_profit, _sd)}` : "", pos.stop_loss ? `SL ${fmtNum(pos.stop_loss, _sd)}` : ""].filter(Boolean).join(" / ");
+      const ltr = document.createElement("tr");
+      ltr.className = !included ? "pf-row-excluded" : "";
+      ltr.dataset.posId = pos.id;
+      ltr.innerHTML =
+        `<td class="roll-include-cell"><input type="checkbox" class="roll-include" data-id="${pos.id}" ${included ? "checked" : ""}></td>` +
+        `<td><input type="checkbox" disabled title="Linear: nothing to roll"></td>` +
+        `<td style="text-align:left;font-size:.72rem">${pos.counterparty || ""}</td>` +
+        `<td style="text-align:left;font-size:.72rem">${pos.instrument || ""}</td>` +
+        `<td style="text-align:left" class="${sideClass}">${pos.side_raw || ""}</td>` +
+        `<td style="text-align:left;color:var(--accent)">${sbPosTypeLabel(pos)}</td>` +
+        `<td style="font-family:monospace" title="Entry / forward price">${fmtNum(pos.strike, _sd)}</td>` +
+        `<td>${pos.expiry || "--"}</td>` +
+        `<td>${pos.expiry ? Math.round(pos.days_remaining || 0) : "--"}</td>` +
+        `<td style="font-family:monospace">${fmtNum(pos.net_qty)}</td>` +
+        `<td style="font-family:monospace">$${fmtNum(pos.mark_price_usd, 2)}</td>` +
+        `<td>--</td>` +
+        `<td class="${pos.current_mtm >= 0 ? 'mtm-pos' : 'mtm-neg'}" style="font-family:monospace">$${fmtNum(pos.current_mtm)}</td>` +
+        `<td colspan="6" style="color:var(--muted);font-size:.72rem;text-align:left">Linear${lvl ? " · " + lvl : ""} · not rolled here</td>` +
+        `<td></td>` +
+        `<td><button class="btn-remove-pos" data-id="${pos.id}" title="Remove trade" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:.85rem;padding:.2rem .4rem;opacity:.6">&times;</button></td>`;
+      $tbody.appendChild(ltr);
+      continue;
+    }
     const rowClass = (checked ? "roll-row-selected" : "") + (!included ? " pf-row-excluded" : "");
     const absQty = Math.abs(pos.net_qty);
     const newDte = rollDteForExpiry(globalExpiry);
@@ -8988,7 +9015,7 @@ function sbRenderTable() {
 function sbInlineUpdate(row) {
   const posId = parseInt(row.dataset.posId);
   const pos = pfData.positions.find(p => p.id === posId);
-  if (!pos) return;
+  if (!pos || sbIsLinear(pos.opt)) return;   // linear rows have no roll inputs
   const newExpCode = row.querySelector(".roll-expiry-select").value;
   const newStrike = parseFloat(row.querySelector(".roll-strike-input").value) || pos.strike;
   const newAbsQty = parseFloat(row.querySelector(".roll-qty-input").value);
@@ -9016,12 +9043,20 @@ function sbInlineUpdate(row) {
 
 // ── Remove position ──────────────────────────────────────
 
+// Takes a row out of the SB book: an option from pfData.positions, a linear
+// row from sbExtra. Kept in sbRemovedPositions for the baseline.
+function sbTakeOut(id) {
+  for (const arr of [pfData.positions, sbExtra]) {
+    const idx = arr.findIndex(p => p.id === id);
+    if (idx !== -1) { const pos = arr[idx]; arr.splice(idx, 1); return pos; }
+  }
+  return null;
+}
+
 function sbRemovePosition(id) {
-  const idx = pfData.positions.findIndex(p => p.id === id);
-  if (idx === -1) return;
-  const pos = pfData.positions[idx];
+  const pos = sbTakeOut(id);
+  if (!pos) return;
   sbRemovedPositions.push(pos);
-  pfData.positions.splice(idx, 1);
   sbIncluded.delete(id);
   sbSelected.delete(id);
   pfSelected.delete(id);
@@ -9033,8 +9068,9 @@ function sbRemovePosition(id) {
 
 function sbComputeRoll() {
   if (!pfData) return;
-  const selectedPositions = pfData.positions.filter(p => sbSelected.has(p.id));
-  if (selectedPositions.length === 0) { alert("Select at least one leg to roll."); return; }
+  // Perps / forwards / synthetics don't roll here (no expiry-strike-vol to move).
+  const selectedPositions = pfData.positions.filter(p => sbSelected.has(p.id) && !sbIsLinear(p.opt));
+  if (selectedPositions.length === 0) { alert("Select at least one option leg to roll (perps, forwards and synthetic forwards can't be rolled here)."); return; }
 
   const globalExpiry = sbGetTargetExpiry();
   const spot = pfData.eth_spot;
@@ -9175,6 +9211,33 @@ function sbRenderRollResults(results, totalCloseValue, totalOpenValue, totalRoll
 
 // ── Structure Builder ────────────────────────────────────
 
+// ── Linear legs / positions: perps, forwards, synthetic forwards ─────────
+// A synthetic forward ("SYNF") is a call and a put at one strike and expiry,
+// zero premium (KeyRock style; sell = sell call + buy put). At r = 0 the pair
+// is worth qty x (spot - K) at every horizon whatever the vol, so it is priced
+// like a perp with an expiry. TP / SL (perps and synthetics) freeze the P&L
+// past the level, as on the Pricing screen and Portfolio P&L.
+//
+// sbExtra holds the Strategy Builder's linear rows: the book's open forwards
+// (incl. synthetics converted to forwards) plus perps / synthetics added here.
+// They count in every SB curve and matrix but stay out of pfData.positions,
+// which the Roll / Sandbox tabs and the Portfolio P&L tables read as options.
+let sbExtra = [];
+function sbIsLinear(t) { return ["PERP", "SYNF", "F"].includes(String(t || "").toUpperCase()); }
+function sbPositions() { return pfData ? pfData.positions.concat(sbExtra) : []; }
+function sbLegStops(leg) {
+  return pricingPerpStops({ side: leg.side, strike: leg.strike, tp: leg.tp, sl: leg.sl, type: leg.type });
+}
+function sbLinearCurve(spots, dir, qty, K, st) {
+  return spots.map(S => dir * qty * (Math.min(Math.max(S, st.lo), st.hi) - K));
+}
+function sbPosTypeLabel(p) {
+  const o = String(p.opt || "").toUpperCase();
+  if (o === "PERP") return "Perp";
+  if (o === "F") return p.option_type === "Synthetic Fwd" ? "Synth Fwd" : "Forward";
+  return o === "C" ? "Call" : "Put";
+}
+
 function sbAddLeg(side, type, strike, qty, expiry) {
   side = side || "buy";
   type = type || "C";
@@ -9199,10 +9262,16 @@ function sbRenderLegs() {
   const expiryOpts = smiles.map(s => `<option value="${s.expiry_code}">${s.expiry_code} (${s.dte}d)</option>`).join("");
 
   sbLegs.forEach((leg, idx) => {
-    const isPerp = leg.type === "PERP";
+    const isPerp = leg.type === "PERP", isSynf = leg.type === "SYNF";
+    const tpsl = `<div class="perp-tpsl" style="display:flex;gap:2px;${isSynf ? "margin-top:2px" : ""}">
+        <input type="number" class="sb-leg-tp" data-idx="${idx}" value="${leg.tp || ""}" step="any" placeholder="TP" style="width:50%;min-width:0;font-size:.72rem"
+               title="Take profit: the price it is closed at in profit (above entry for a buy, below for a sell). Blank = none. The curves stop gaining past it.">
+        <input type="number" class="sb-leg-sl" data-idx="${idx}" value="${leg.sl || ""}" step="any" placeholder="SL" style="width:50%;min-width:0;font-size:.72rem"
+               title="Stop loss: the price it is closed at in loss (below entry for a buy, above for a sell). Blank = none. The curves stop losing past it.">
+      </div>`;
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td>${isPerp ? '<span style="color:var(--muted)">N/A</span>' : `<select class="sb-leg-expiry" data-idx="${idx}">${expiryOpts}</select>`}</td>
+      <td>${isPerp ? tpsl : `<select class="sb-leg-expiry" data-idx="${idx}">${expiryOpts}</select>${isSynf ? tpsl : ""}`}</td>
       <td class="side-type-cell">
         <select class="sb-leg-side" data-idx="${idx}" style="width:48%">
           <option value="buy" ${leg.side === "buy" ? "selected" : ""}>Buy</option>
@@ -9210,13 +9279,14 @@ function sbRenderLegs() {
         <select class="sb-leg-type" data-idx="${idx}" style="width:48%">
           <option value="C" ${leg.type === "C" ? "selected" : ""}>Call</option>
           <option value="P" ${leg.type === "P" ? "selected" : ""}>Put</option>
-          <option value="PERP" ${leg.type === "PERP" ? "selected" : ""}>Perp</option></select>
+          <option value="PERP" ${isPerp ? "selected" : ""} title="Perp: linear, entry price in the Strike box, TP / SL in the Expiry box">Perp</option>
+          <option value="SYNF" ${isSynf ? "selected" : ""} title="Synthetic forward: call + put at one strike and expiry, zero premium (sell = sell call + buy put). Forward price in the Strike box; expiry and TP / SL in the Expiry box">Synth Fwd (C/P)</option></select>
       </td>
-      <td><input type="number" class="sb-leg-strike" data-idx="${idx}" value="${leg.strike}" step="any" ${isPerp ? 'title="Entry price for perpetual"' : ""}></td>
+      <td><input type="number" class="sb-leg-strike" data-idx="${idx}" value="${leg.strike}" step="any" ${isPerp ? 'title="Entry price for perpetual"' : isSynf ? 'title="Forward price: strike of both the call and the put"' : ""}></td>
       <td><input type="number" class="sb-leg-qty" data-idx="${idx}" value="${leg.qty}" step="100" min="1"></td>
       <td><button class="btn-remove sb-leg-remove" data-idx="${idx}">✕</button></td>`;
     $tbody.appendChild(tr);
-    // Set expiry value after append (only for options, not perps)
+    // Set expiry value after append (options and synthetic forwards, not perps)
     if (!isPerp) {
       const expSel = tr.querySelector(".sb-leg-expiry");
       if (expSel) expSel.value = leg.expiry;
@@ -9226,7 +9296,15 @@ function sbRenderLegs() {
   // Wire changes
   $tbody.querySelectorAll(".sb-leg-expiry").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].expiry = el.value; }));
   $tbody.querySelectorAll(".sb-leg-side").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].side = el.value; }));
-  $tbody.querySelectorAll(".sb-leg-type").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].type = el.value; }));
+  // A type switch changes the row's cells (expiry picker / TP-SL boxes): redraw.
+  $tbody.querySelectorAll(".sb-leg-type").forEach(el => el.addEventListener("change", () => {
+    const leg = sbLegs[el.dataset.idx];
+    leg.type = el.value;
+    if (leg.type !== "PERP" && !leg.expiry) leg.expiry = sbGetTargetExpiry() || ((pfData ? pfData.vol_surface || [] : [])[0] || {}).expiry_code || "";
+    sbRenderLegs();
+  }));
+  $tbody.querySelectorAll(".sb-leg-tp").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].tp = el.value; }));
+  $tbody.querySelectorAll(".sb-leg-sl").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].sl = el.value; }));
   $tbody.querySelectorAll(".sb-leg-strike").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].strike = parseFloat(el.value) || 0; }));
   $tbody.querySelectorAll(".sb-leg-qty").forEach(el => el.addEventListener("change", () => { sbLegs[el.dataset.idx].qty = parseFloat(el.value) || 1; }));
   $tbody.querySelectorAll(".sb-leg-remove").forEach(el => el.addEventListener("click", () => sbRemoveLeg(parseInt(el.dataset.idx))));
@@ -9266,6 +9344,11 @@ function sbApplyTemplate(name) {
       sbLegs.push({ side: "buy", type: "PERP", strike: spot, qty: 1000, expiry: "" }); break;
     case "short_perp":
       sbLegs.push({ side: "sell", type: "PERP", strike: spot, qty: 1000, expiry: "" }); break;
+    // Synthetic forward: call + put at one strike, zero premium (KeyRock style).
+    case "synth_short_fwd":
+      sbLegs.push({ side: "sell", type: "SYNF", strike: K, qty: 1000, expiry: exp }); break;
+    case "synth_long_fwd":
+      sbLegs.push({ side: "buy", type: "SYNF", strike: K, qty: 1000, expiry: exp }); break;
   }
   document.querySelectorAll(".sb-template").forEach(b => b.classList.remove("active"));
   const btn = document.querySelector(`.sb-template[data-strategy="${name}"]`);
@@ -9313,12 +9396,22 @@ function sbPriceStructure() {
   for (const leg of sbLegs) {
     const dir = leg.side === "buy" ? 1 : -1;
 
-    if (leg.type === "PERP") {
-      // Perpetual: no premium, linear P&L from entry price (strike field = entry price)
+    if (leg.type === "PERP" || leg.type === "SYNF") {
+      // Perp / synthetic forward: no premium, linear P&L from the entry /
+      // forward price (strike field), frozen past its TP / SL.
       const entryPrice = leg.strike || spot;
+      const st = sbLegStops({ ...leg, strike: entryPrice });
+      if (st.err) { alert(st.err); return; }
+      let dte = 0;
+      if (leg.type === "SYNF") {
+        if (!leg.expiry) { alert("Each synthetic forward needs an expiry."); return; }
+        const e = (pfData.vol_surface || []).find(s => s.expiry_code === leg.expiry);
+        dte = e ? e.dte : 0;
+      }
       sbLegsPriced.push({
-        ...leg, strike: entryPrice, dte: 0, ivPct: 0, sigma: 0,
-        bsPremEth: 0, bsPremUsd: 0, dir, totalCost: 0,
+        ...leg, strike: entryPrice, dte, ivPct: 0, sigma: 0,
+        bsPremEth: 0, bsPremUsd: 0, dir, totalCost: 0, stops: st,
+        day1: dir * leg.qty * (spot - entryPrice),
       });
       continue;
     }
@@ -9364,20 +9457,23 @@ function sbPriceStructure() {
   const $tbody = document.getElementById("sb-premiums-body");
   $tbody.innerHTML = "";
   for (const lp of sbLegsPriced) {
-    const isPerp = lp.type === "PERP";
-    const typeLabel = isPerp ? "Perp" : (lp.type === "C" ? "Call" : "Put");
+    const isPerp = lp.type === "PERP", isSynf = lp.type === "SYNF", isLin = isPerp || isSynf;
+    const stopsTxt = isLin && lp.stops ? [lp.stops.tp != null ? `TP ${lp.stops.tp}` : "", lp.stops.sl != null ? `SL ${lp.stops.sl}` : ""].filter(Boolean).join(" / ") : "";
+    const typeLabel = (isSynf ? "Synth Fwd" : isPerp ? "Perp" : (lp.type === "C" ? "Call" : "Put"))
+      + (stopsTxt ? ` <span style="color:var(--muted);font-size:.68rem">${stopsTxt}</span>` : "")
+      + (isSynf ? ` <span style="color:var(--muted);font-size:.68rem" title="Zero-cost call/put pair: the fair strike is spot (${fmtSpot(spot)}), so this strike is worth this much on day one">day-one ${lp.day1 >= 0 ? "+" : "-"}$${Math.abs(Math.round(lp.day1)).toLocaleString()}</span>` : "");
     const tr = document.createElement("tr");
     tr.innerHTML =
       `<td style="text-align:left">${isPerp ? "--" : lp.expiry}</td>` +
       `<td style="text-align:left;color:${lp.side === "buy" ? "var(--green)" : "var(--red)"}">${lp.side}</td>` +
       `<td>${typeLabel}</td>` +
-      `<td style="font-family:monospace">${isPerp ? "$" + lp.strike.toLocaleString() : lp.strike.toLocaleString()}</td>` +
+      `<td style="font-family:monospace">${isLin ? "$" + lp.strike.toLocaleString() : lp.strike.toLocaleString()}</td>` +
       `<td>${isPerp ? "--" : lp.dte + "d"}</td>` +
-      `<td>${isPerp ? "--" : lp.ivPct.toFixed(1) + "%"}</td>` +
+      `<td>${isLin ? "--" : lp.ivPct.toFixed(1) + "%"}</td>` +
       `<td style="font-family:monospace">${lp.qty.toLocaleString()}</td>` +
-      `<td style="font-family:monospace">${isPerp ? "$0" : "$" + fmtPrem(lp.bsPremUsd)}</td>` +
+      `<td style="font-family:monospace">${isLin ? "$0" : "$" + fmtPrem(lp.bsPremUsd)}</td>` +
       `<td style="font-family:monospace;color:${lp.side === 'sell' ? 'var(--green)' : 'var(--red)'}">` +
-        `${isPerp ? "$0" : "$" + fmtPremTotal(lp.qty * lp.bsPremUsd)}</td>`;
+        `${isLin ? "$0" : "$" + fmtPremTotal(lp.qty * lp.bsPremUsd)}</td>`;
     $tbody.appendChild(tr);
   }
 
@@ -9402,12 +9498,11 @@ function sbComputeStructureCurve(spots, horizon) {
   const result = new Array(spots.length).fill(0);
   if (!sbLegsPriced || sbLegsPriced.length === 0) return result;
   for (const lp of sbLegsPriced) {
-    if (lp.type === "PERP") {
-      // Perpetual: linear P&L = direction * qty * (spot - entry_price)
-      // No time decay, no expiry — same payoff at all horizons
-      for (let i = 0; i < spots.length; i++) {
-        result[i] += lp.dir * lp.qty * (spots[i] - lp.strike);
-      }
+    if (lp.type === "PERP" || lp.type === "SYNF") {
+      // Perp / synthetic forward: linear P&L = direction * qty * (spot - entry),
+      // same at every horizon, frozen past the TP / SL.
+      const curve = sbLinearCurve(spots, lp.dir, lp.qty, lp.strike, lp.stops || { lo: -Infinity, hi: Infinity });
+      for (let i = 0; i < spots.length; i++) result[i] += curve[i];
     } else {
       const T = Math.max(lp.dte - horizon, 0) / 365.25;
       for (let i = 0; i < spots.length; i++) {
@@ -9438,15 +9533,21 @@ async function sbAddToPortfolio() {
       const spots = pfData.spot_ladder;
       const allHorizons = pfData.all_horizons;
 
-      if (lp.type === "PERP") {
-        // Perpetual position: linear payoff at all horizons
+      if (lp.type === "PERP" || lp.type === "SYNF") {
+        // Perp / synthetic forward: linear payoff at all horizons, frozen past
+        // its TP / SL. Kept in sbExtra (the SB's linear rows), not in
+        // pfData.positions, which other tabs read as options only.
+        const isSynf = lp.type === "SYNF";
         const entryPrice = lp.strike;
         const spot = pfData.eth_spot;
+        const st = lp.stops || { lo: -Infinity, hi: Infinity, tp: null, sl: null };
         const payoff = {};
         for (const h of allHorizons) {
-          payoff[String(h)] = spots.map(s => Math.round(signedQty * (s - entryPrice) * 100) / 100);
+          payoff[String(h)] = sbLinearCurve(spots, sign, lp.qty, entryPrice, st).map(v => Math.round(v * 100) / 100);
         }
-        const markUsd = spot - entryPrice;  // current unrealized P&L per unit
+        const live = spot > st.lo && spot < st.hi;
+        const mtm = sbLinearCurve([spot], sign, lp.qty, entryPrice, st)[0];
+        const expIso = isSynf ? (pricingExpiryIso(lp.expiry) || "") : "";
 
         const newPos = {
           id: pfNextId++,
@@ -9454,30 +9555,31 @@ async function sbAddToPortfolio() {
           trade_id: null,
           trade_date: new Date().toISOString().split("T")[0],
           side_raw: lp.side === "sell" ? "Sell" : "Buy",
-          option_type: "Perpetual",
-          instrument: `${currentAsset}-PERPETUAL`,
-          expiry: "",
-          days_remaining: 0,
+          option_type: isSynf ? "Synthetic Fwd" : "Perpetual",
+          instrument: isSynf ? `${currentAsset}-${lp.expiry}-${entryPrice}-SYNF` : `${currentAsset}-PERPETUAL`,
+          expiry: expIso,
+          days_remaining: isSynf ? lp.dte : 0,
           strike: entryPrice,
           pct_otm_entry: 0,
           qty: lp.qty,
           notional_mm: 0,
           premium_per: 0,
           premium_usd: 0,
-          opt: "PERP",
+          opt: isSynf ? "F" : "PERP",
+          is_linear: true,
           side: sign > 0 ? "Long" : "Short",
           net_qty: signedQty,
           pct_otm_live: 0,
           iv_pct: 0,
-          delta: sign, gamma: 0, theta: 0, vega: 0,
-          mark_price_usd: Math.abs(markUsd),
-          current_mtm: Math.round(signedQty * markUsd * 100) / 100,
+          delta: live ? sign : 0, gamma: 0, theta: 0, vega: 0,
+          mark_price_usd: spot,
+          current_mtm: Math.round(mtm * 100) / 100,
           notional_live: Math.round(lp.qty * spot * 100) / 100,
           payoff_by_horizon: payoff,
+          take_profit: st.tp, stop_loss: st.sl,
         };
 
-        pfData.positions.push(newPos);
-        pfSelected.add(newPos.id);
+        sbExtra.push(newPos);
         sbIncluded.add(newPos.id);
         continue;
       }
@@ -9659,7 +9761,7 @@ function sbDrawChart(results) {
   const spot = pfData.eth_spot;
   const hasRolls = results && results.length > 0;
   const rollMap = hasRolls ? rollBuildRollMap(results) : new Map();
-  const allPositions = pfData.positions;
+  const allPositions = sbPositions();
   const includedPositions = allPositions.filter(p => sbIncluded.has(p.id));
   const hasExclusion = allPositions.some(p => !sbIncluded.has(p.id)) || sbRemovedPositions.length > 0;
   const hasNewPositions = sbOriginalPositionIds && allPositions.some(p => !sbOriginalPositionIds.has(p.id));
@@ -9747,7 +9849,7 @@ function sbRenderMtmGrid(results) {
   const spots = pfData.spot_ladder;
   const horizons = pfData.matrix_horizons;
   const ethSpot = pfData.eth_spot;
-  const allPositions = pfData.positions;
+  const allPositions = sbPositions();
   const includedPositions = allPositions.filter(p => sbIncluded.has(p.id));
   const hasRolls = results && results.length > 0;
   const hasExclusion = allPositions.some(p => !sbIncluded.has(p.id)) || sbRemovedPositions.length > 0;
@@ -9846,11 +9948,8 @@ document.getElementById("btn-sb-delete-selected").addEventListener("click", () =
   if (ids.length === 0) { alert("Select at least one trade to delete."); return; }
   if (!confirm(`Delete ${ids.length} selected trade${ids.length !== 1 ? "s" : ""} from portfolio?`)) return;
   for (const id of ids) {
-    const idx = pfData.positions.findIndex(p => p.id === id);
-    if (idx !== -1) {
-      sbRemovedPositions.push(pfData.positions[idx]);
-      pfData.positions.splice(idx, 1);
-    }
+    const pos = sbTakeOut(id);
+    if (pos) sbRemovedPositions.push(pos);
     sbIncluded.delete(id);
     sbSelected.delete(id);
     pfSelected.delete(id);
@@ -9890,7 +9989,7 @@ document.getElementById("sb-include-all").addEventListener("change", (e) => {
 document.getElementById("btn-sb-expiring-10d").addEventListener("click", () => {
   if (!pfData) return;
   sbSelected.clear();
-  pfData.positions.forEach(p => { if (p.days_remaining <= 10) sbSelected.add(p.id); });
+  pfData.positions.forEach(p => { if (p.days_remaining <= 10 && !sbIsLinear(p.opt)) sbSelected.add(p.id); });
   sbRenderTable();
 });
 
@@ -10253,6 +10352,11 @@ async function execCheckStatus() {
 
 // Send priced legs from Strategy Builder to Execution
 function execSendFromBuilder(pricedLegs) {
+  // A synthetic forward trades as its two options: sell = sell call + buy put.
+  pricedLegs = pricedLegs.flatMap(lp => lp.type !== "SYNF" ? [lp] : [
+    { ...lp, type: "C" },
+    { ...lp, type: "P", side: lp.side === "buy" ? "sell" : "buy" },
+  ]);
   for (const lp of pricedLegs) {
     const instrument = lp.type === "PERP" ? "ETH-PERPETUAL" : `ETH-${lp.expiry}-${lp.strike}-${lp.type}`;
     execOrders.push({

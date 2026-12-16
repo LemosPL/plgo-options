@@ -1165,6 +1165,8 @@
               <button class="btn-template sb-template" data-strategy="iron_condor">Iron Condor</button>
               <button class="btn-template sb-template" data-strategy="long_perp">Long Perp</button>
               <button class="btn-template sb-template" data-strategy="short_perp">Short Perp</button>
+              <button class="btn-template sb-template" data-strategy="synth_short_fwd" title="Synthetic short forward (KeyRock style): sell a call + buy a put at one strike and expiry, zero premium. TP / SL on the leg.">Synth Short Fwd</button>
+              <button class="btn-template sb-template" data-strategy="synth_long_fwd" title="Synthetic long forward: buy a call + sell a put at one strike and expiry, zero premium. TP / SL on the leg.">Synth Long Fwd</button>
             </div>
           </div>
           <table id="sb-legs-table">
@@ -1177,7 +1179,7 @@
             </colgroup>
             <thead>
               <tr>
-                <th>Expiry</th>
+                <th title="Options: expiry. Perps: take profit / stop loss. Synthetic forwards: expiry plus take profit / stop loss">Expiry · TP/SL</th>
                 <th>Side / Type</th>
                 <th>Strike</th>
                 <th>Qty</th>
@@ -4728,7 +4730,7 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=241"></script>
+<script src="/static/app.js?v=242"></script>
 <script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>
