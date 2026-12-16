@@ -2079,6 +2079,14 @@ function tmForwardRowHtml(t, f) {
     </tr>`;
 }
 
+// Closed / settled forwards: hidden unless "Show Closed Forwards" is ticked.
+function tmClosedForwardsShown() {
+  const closed = (tmForwards && tmForwards.closed) || [];
+  const $n = document.getElementById("tm-closed-fwd-count");
+  if ($n) $n.textContent = closed.length ? `(${closed.length})` : "";
+  return document.getElementById("tm-show-closed-fwd")?.checked ? closed : [];
+}
+
 // Open forwards (Forwards: cash-settled, booked via New Trade -> Forward) as
 // rows of the trades table, in the same shape as an option row.
 function tmForwardRows() {
@@ -2096,7 +2104,7 @@ function tmForwardRows() {
       gamma: 0, theta: f.qty ? f.theta / f.qty : 0, vega: 0, mark_price_usd: f.fair_forward,
       current_mtm: f.mtm, trade_id: f.external_ref || "", db_status: "active",
     };
-  }).concat(((tmForwards && tmForwards.closed) || []).map(f => {
+  }).concat(tmClosedForwardsShown().map(f => {
     let code = f.maturity_date;
     try { code = new Date(f.maturity_date + "T00:00:00Z").toUTCString().slice(5, 16).replace(/ /g, "").toUpperCase(); } catch (_) {}
     return {
@@ -2382,6 +2390,7 @@ document.getElementById("tm-table").addEventListener("click", e => {
 });
 document.getElementById("tm-search").addEventListener("input", () => tmRenderTable());
 document.getElementById("tm-show-expired").addEventListener("change", () => tmLoad());
+document.getElementById("tm-show-closed-fwd")?.addEventListener("change", () => tmRenderTable());
 document.getElementById("btn-tm-refresh").addEventListener("click", () => tmLoad());
 
 // ─── Trade CRUD ─────────────────────────────────────────────
@@ -2716,8 +2725,8 @@ function tmEditForward(fid) {
 function tfSyncAsOptions() {
   const on = document.getElementById("tf-fwd-asopt")?.checked;
   document.querySelectorAll(".tf-fwd-asopt-field").forEach(el => { el.style.display = on ? "" : "none"; });
-  // A call/put pair's stop / target are set on the Forwards Monitor.
-  document.querySelectorAll(".tf-fwd-levels-field").forEach(el => { el.style.display = on ? "none" : ""; });
+  // Stop / target apply either way: a call/put pair is carried as a forward too.
+  document.querySelectorAll(".tf-fwd-levels-field").forEach(el => { el.style.display = ""; });
 }
 document.getElementById("tf-fwd-asopt")?.addEventListener("change", tfSyncAsOptions);
 
@@ -2757,13 +2766,15 @@ async function tfSaveForward() {
     const legs = sell ? `SELL ${q} call + BUY ${q} put` : `BUY ${q} call + SELL ${q} put`;
     if (!confirm(`Book as options: ${legs} ${body.asset} @ ${body.forward_price}, expiring ${body.maturity_date}, with ${body.counterparty}`
       + (callPrem || putPrem ? ` (call premium $${callPrem.toLocaleString()} ${sell ? "received" : "paid"}, put $${putPrem.toLocaleString()} ${sell ? "paid" : "received"})` : "")
+      + [body.take_profit ? `, TP ${body.take_profit}` : "", body.stop_loss ? `, SL ${body.stop_loss}` : ""].join("")
       + `.\n\nCarried as a ${sell ? "SELL" : "BUY"} forward and shown as its two legs (one colour), out of the options book.`)) return;
     try {
       const r = await fetch("/api/forwards/as-options", {
         method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ asset: body.asset, counterparty: body.counterparty, side: body.side, qty: body.qty,
           strike: body.forward_price, trade_date: body.trade_date, maturity_date: body.maturity_date,
-          call_premium_usd: callPrem, put_premium_usd: putPrem, external_ref: body.external_ref, note: body.note }),
+          call_premium_usd: callPrem, put_premium_usd: putPrem, external_ref: body.external_ref, note: body.note,
+          take_profit: body.take_profit, stop_loss: body.stop_loss }),
       });
       if (!r.ok) {
         const j = await r.json().catch(() => ({}));
@@ -5390,6 +5401,25 @@ function pfRenderPayoffChart() {
           showlegend: isStop ? !shownStop : !shownTarget,
           line: { color: isStop ? "#f85149" : "#3fb950", width: hit ? 2.5 : 1.5, dash: "dot" },
           hovertemplate: `${label}${hit ? " · HIT" : ""}<br>MTM there: $${Math.round(x.mtm_at).toLocaleString()}<extra></extra>`,
+        });
+        if (isStop) shownStop = true; else shownTarget = true;
+      }
+    }
+    // Same for synthetic forwards still carried as option legs (/pnl
+    // synthetic_levels): their two legs' curves stop at these levels.
+    for (const s of (pfData && pfData.synthetic_levels) || []) {
+      const inBook = [s.call_id, s.put_id].some(id => pfOldSet.has(id) || pfNewSet.has(id));
+      if (!inBook) continue;
+      for (const [x, isStop] of [[s.stop_loss, true], [s.take_profit, false]]) {
+        if (!(x > 0)) continue;
+        const label = `${isStop ? "Stop" : "Target"} $${fmtSpot(x)} · ${s.counterparty} synthetic ${s.side} ${Math.round(s.qty).toLocaleString()} @ ${fmtSpot(s.strike)}`;
+        traces.push({
+          x: [x, x], y: [yLo, yHi], type: "scatter", mode: "lines",
+          name: isStop ? "Forward stop loss" : "Forward take profit",
+          legendgroup: isStop ? "fwd_stop" : "fwd_target",
+          showlegend: isStop ? !shownStop : !shownTarget,
+          line: { color: isStop ? "#f85149" : "#3fb950", width: 1.5, dash: "dot" },
+          hovertemplate: `${label}<extra></extra>`,
         });
         if (isStop) shownStop = true; else shownTarget = true;
       }

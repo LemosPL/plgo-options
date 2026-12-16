@@ -493,3 +493,40 @@ def test_forward_curves_stop_at_take_profit_and_stop_loss():
                               [{"days": 0}], 3000.0, "ETH")
     assert rows[0]["payoff_by_horizon"]["0"] == [pytest.approx(5_000), 0.0, pytest.approx(-3_000)]
     assert rows[1]["payoff_by_horizon"]["0"] == [pytest.approx(-10_000), 0.0, pytest.approx(5_000)]
+
+
+def test_book_as_options_with_take_profit_stop_loss(monkeypatch):
+    from plgo_options.data.database import AUDIT_SCHEMA
+    db = _with_trades(monkeypatch, [], spot=0.60)
+    asyncio.run(db.execute(AUDIT_SCHEMA))
+    body = dict(asset="FIL", counterparty="KeyRock", side="sell", qty=4_000_000, strike=0.75,
+                trade_date="2026-11-17", maturity_date="2026-12-26", take_profit=0.67, stop_loss=0.83)
+    with pytest.raises(HTTPException):          # a short's stop must sit above its target
+        asyncio.run(route.book_as_options(route.AsOptionsIn(**{**body, "take_profit": 0.9}), REQ))
+    f = asyncio.run(route.book_as_options(route.AsOptionsIn(**body), REQ))
+    book = asyncio.run(route.build_forward_book("FIL", 0.60, today=date(2026, 11, 20)))
+    t = next(t for t in book["trades"] if t["id"] == f["id"])
+    assert (t["take_profit"], t["stop_loss"]) == (0.67, 0.83)
+    asyncio.run(db.close())
+
+
+def test_option_pair_curves_stop_at_synthetic_levels():
+    import numpy as np
+    from plgo_options.web.routes.portfolio import _clip_synthetic_levels
+    ladder = np.array([2000.0, 2500.0, 3000.0, 3500.0, 4000.0])
+    # Short synthetic at 3000 (sold call + bought put): pair = -(S - 3000) per unit, 10 units.
+    call = {"id": 1, "payoff_by_horizon": {"0": [0.0, 0.0, 0.0, -5000.0, -10000.0]},
+            "pnl_by_horizon": {"0": [0.0, 0.0, 0.0, -5000.0, -10000.0]}}
+    put = {"id": 2, "payoff_by_horizon": {"0": [10000.0, 5000.0, 0.0, 0.0, 0.0]},
+           "pnl_by_horizon": {"0": [10000.0, 5000.0, 0.0, 0.0, 0.0]}}
+    other = {"id": 3, "payoff_by_horizon": {"0": [1.0] * 5}, "pnl_by_horizon": {"0": [1.0] * 5}}
+    syn = [{"key": "syn:1-2", "side": "sell", "qty": 10.0, "strike": 3000.0, "expiry": "2026-12-26",
+            "counterparty": "KeyRock", "call": {"id": 1}, "put": {"id": 2}}]
+    levels = {"syn:1-2": {"take_profit": 2500.0, "stop_loss": 3500.0}}
+    out = _clip_synthetic_levels([call, put, other], syn, levels, ladder)
+    pair = [c + p for c, p in zip(call["pnl_by_horizon"]["0"], put["pnl_by_horizon"]["0"])]
+    assert pair == [5000.0, 5000.0, 0.0, -5000.0, -5000.0]       # frozen past TP 2500 / SL 3500
+    assert call["payoff_by_horizon"]["0"][-1] == -5000.0 and other["pnl_by_horizon"]["0"] == [1.0] * 5
+    assert out[0]["call_id"] == 1 and out[0]["stop_loss"] == 3500.0
+    # No levels set: curves untouched.
+    assert _clip_synthetic_levels([other], [{**syn[0], "key": "syn:9-9"}], levels, ladder) == []

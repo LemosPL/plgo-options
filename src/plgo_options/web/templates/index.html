@@ -318,6 +318,9 @@
         <label class="toggle-label" style="margin:0">
           <input type="checkbox" id="tm-show-expired"> Show Expired
         </label>
+        <label class="toggle-label" style="margin:0" title="Closed / settled forwards are hidden from the trades table; tick to list them (greyed, tagged)">
+          <input type="checkbox" id="tm-show-closed-fwd"> Show Closed Forwards <span id="tm-closed-fwd-count" style="color:var(--muted)"></span>
+        </label>
         <button id="btn-tm-refresh" class="btn-primary" style="width:auto">Refresh</button>
         <button id="btn-tm-export" class="btn-primary" style="width:auto">Export</button>
       </div>
@@ -4723,7 +4726,7 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=238"></script>
+<script src="/static/app.js?v=239"></script>
 <script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>

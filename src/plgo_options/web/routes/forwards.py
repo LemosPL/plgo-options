@@ -382,6 +382,10 @@ class AsOptionsIn(BaseModel):
     put_premium_usd: float = 0.0
     external_ref: str = ""
     note: str = ""
+    # Stop loss / take profit (spot prices) on the forward the pair becomes;
+    # blank = none. Saved under fwd:<id> like a forward booked directly.
+    stop_loss: float | None = Field(default=None, gt=0)
+    take_profit: float | None = Field(default=None, gt=0)
 
 
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
@@ -402,6 +406,7 @@ async def book_as_options(body: AsOptionsIn, request: Request):
     f = _check({"asset": body.asset, "counterparty": body.counterparty, "side": body.side,
                 "trade_date": body.trade_date, "maturity_date": body.maturity_date})
     a = f["asset"].upper()
+    _check_levels(f["side"], body.stop_loss, body.take_profit)
     exp = _date(f["maturity_date"], "maturity_date")
     short = f["side"] == "sell"
     legs_in = [("Call", "Sell" if short else "Buy", body.call_premium_usd),
@@ -427,6 +432,8 @@ async def book_as_options(body: AsOptionsIn, request: Request):
         await db.commit()
         raise HTTPException(status_code=500, detail="the two legs did not pair up as a forward")
     fid = await repo.convert_synthetic(db, syn[0], a, user)
+    if body.stop_loss is not None or body.take_profit is not None:
+        await _save_levels(db, fid, a, f["side"], body.stop_loss, body.take_profit, user)
     if body.note.strip():
         await repo.update_forward(db, fid, {"note": f"{body.note.strip()} · " + (await repo.get_forward(db, fid))["note"]}, user)
     return await repo.get_forward(db, fid)

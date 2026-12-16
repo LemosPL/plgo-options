@@ -40,6 +40,45 @@ def _level_band(signed_qty: float, stop_loss, take_profit) -> tuple[float, float
     return (below if below is not None else float("-inf"), above if above is not None else float("inf"))
 
 
+def _clip_curve(ladder: np.ndarray, ys: list[float], lo: float, hi: float) -> list[float]:
+    """A curve frozen past [lo, hi]: beyond a level it keeps its value AT the level."""
+    y = np.asarray(ys, dtype=float).copy()
+    if math.isfinite(lo):
+        y[ladder < lo] = np.interp(lo, ladder, y)
+    if math.isfinite(hi):
+        y[ladder > hi] = np.interp(hi, ladder, y)
+    return np.round(y, 2).tolist()
+
+
+def _clip_synthetic_levels(enriched: list[dict], synthetics: list[dict], levels: dict,
+                           ladder: np.ndarray) -> list[dict]:
+    """Synthetic forwards still carried as option legs (a call/put pair at one
+    strike, e.g. inside a bigger deal) with a stop / target set on the Forwards
+    Monitor (forward_levels under syn:<call>-<put>): both legs' curves are
+    frozen past the levels, at every horizon, like a booked forward's (the
+    pair is unwound there, so the pair's value stays at its value at the
+    level). Returns the pairs it applied to, for the chart's level lines."""
+    by_id = {e["id"]: e for e in enriched}
+    out = []
+    for s in synthetics:
+        lv = levels.get(s["key"]) or {}
+        signed = s["qty"] * (1.0 if s["side"] == "buy" else -1.0)
+        lo, hi = _level_band(signed, lv.get("stop_loss"), lv.get("take_profit"))
+        legs = [by_id.get(s["call"]["id"]), by_id.get(s["put"]["id"])]
+        if (not math.isfinite(lo) and not math.isfinite(hi)) or None in legs:
+            continue
+        for e in legs:
+            for field in ("payoff_by_horizon", "pnl_by_horizon"):
+                e[field] = {h: _clip_curve(ladder, ys, lo, hi) for h, ys in (e.get(field) or {}).items()}
+            e["synthetic_levels"] = {"key": s["key"], "stop_loss": lv.get("stop_loss"),
+                                     "take_profit": lv.get("take_profit")}
+        out.append({"key": s["key"], "call_id": s["call"]["id"], "put_id": s["put"]["id"],
+                    "counterparty": s["counterparty"], "side": s["side"], "qty": s["qty"],
+                    "strike": s["strike"], "expiry": s["expiry"],
+                    "stop_loss": lv.get("stop_loss"), "take_profit": lv.get("take_profit")})
+    return out
+
+
 def _forward_positions(book: dict, ladder: list[float], horizons: list[int],
                        decay_cal: list[dict], spot: float, asset: str) -> list[dict]:
     """Open forwards shaped like /pnl positions: curves over the spot ladder
@@ -862,6 +901,19 @@ async def portfolio_pnl(asset: str = "ETH", include_expired: bool = False,
     if not enriched and not has_forwards:
         raise HTTPException(status_code=404, detail="No valid trades found")
 
+    # 3b. Stop / target on synthetic forwards still booked as options.
+    synthetic_levels: list[dict] = []
+    try:
+        from plgo_options.data.forward_repository import get_levels
+        from plgo_options.pricing.forwards import find_synthetic_forwards
+        active_rows = [t for t in (db_trades if "db_trades" in locals() else []) if t.get("status") == "active"]
+        synthetics = find_synthetic_forwards(active_rows)
+        if synthetics:
+            levels = await get_levels(await get_db(), asset.upper())
+            synthetic_levels = _clip_synthetic_levels(enriched, synthetics, levels, spot_arr)
+    except Exception as e:
+        logging.getLogger(__name__).warning("synthetic forward levels unavailable: %s", e)
+
     # 4. Totals
     total_entry = sum(abs(ep["premium_usd"]) for ep in enriched)
     total_mtm = sum(ep["current_mtm"] for ep in enriched)
@@ -1090,6 +1142,9 @@ async def portfolio_pnl(asset: str = "ETH", include_expired: bool = False,
         # part of `positions`, so nothing that reads positions double-counts
         # them (the optimizer run gets them via _build_perp_positions).
         "forward_positions": forward_positions,
+        # Synthetic forwards carried as option legs whose curves stop at a
+        # stop / target (see _clip_synthetic_levels); the chart draws the levels.
+        "synthetic_levels": synthetic_levels,
         "totals": {
             "total_entry_premium": round(total_entry, 2),
             "current_total_mtm": round(total_mtm, 2),
