@@ -20,6 +20,7 @@ is what trading on OKX saves once hedged. The basis section shows the gap itself
                size) would have saved, as a share of what Deribit's touch costs over its mid (half
                the spread plus the fee), and how much more of the leg the two touches together fill
                than Deribit's alone
+    daily      the legs' saving per UTC day, as the legs section adds them up: is it steady?
 """
 
 from __future__ import annotations
@@ -164,12 +165,9 @@ def edge(m: pd.DataFrame) -> list[dict]:
     return out
 
 
-def legs(m: pd.DataFrame, bot_legs: list[dict]) -> list[dict]:
-    """For each bot leg {instrument, side, qty}, over the ticks Deribit quotes it two-sided: what
-    Deribit's touch costs over its mid (fee plus half the spread, on the whole leg), what OKX-first
-    would save (USD), and the share of the leg the touches fill, Deribit's alone and with OKX's
-    where it is no worse after fees."""
-    out = []
+def _leg_ticks(m: pd.DataFrame, bot_legs: list[dict]):
+    """Per bot leg it can price: (leg, per tick: Deribit's cost over mid, OKX-first's saving, the touches'
+    fills, OKX's gain per ETH and whether it quotes), over the ticks Deribit quotes the leg two-sided."""
     idx = m.set_index(["expiry", "strike", "cp"]).sort_index()
     for leg in bot_legs:
         parsed = leg_of(leg["instrument"])
@@ -184,21 +182,46 @@ def legs(m: pd.DataFrame, bot_legs: list[dict]) -> list[dict]:
             continue
         p_d, a_d, p_o, a_o = p_d[ok], a_d[ok].fillna(0), p_o[ok], a_o[ok].fillna(0)
         mid = ((g.ask_usd_dbt + g.bid_usd_dbt) / 2)[ok]
-        dbt_cost = ((p_d - mid) if buy else (mid - p_d)) * qty
         gain = ((p_d - p_o) if buy else (p_o - p_d)).fillna(-np.inf)
         okx_take = np.where(gain > 0, np.minimum(a_o, qty), 0.0)
-        saving = np.where(gain > 0, gain, 0.0) * okx_take
-        fill_d = np.minimum(a_d, qty) / qty
-        fill_both = np.minimum(a_d + np.where(gain >= 0, a_o, 0.0), qty) / qty
-        out.append({"instrument": leg["instrument"], "side": leg["side"], "qty": qty,
-                    "ticks": int(ok.sum()), "okx_quoted_pct": round(100 * float(p_o.notna().mean()), 1),
-                    "okx_better_pct": round(100 * float((gain > 0).mean()), 1),
-                    "saving_usd_mean": round(float(saving.mean()), 2),
-                    "dbt_cost_usd_mean": round(float(dbt_cost.mean()), 2),
-                    "saving_pct_of_dbt_cost": round(100 * float(saving.mean() / dbt_cost.mean()), 1)
-                    if dbt_cost.mean() > 0 else None,
-                    "touch_fill_dbt_pct": round(100 * float(fill_d.mean()), 1),
-                    "touch_fill_both_pct": round(100 * float(fill_both.mean()), 1)})
+        yield leg, pd.DataFrame({
+            "tick": g.tick[ok].to_numpy(), "dbt_cost": (((p_d - mid) if buy else (mid - p_d)) * qty).to_numpy(),
+            "saving": np.where(gain > 0, gain, 0.0) * okx_take, "gain": gain.to_numpy(),
+            "okx_quoted": p_o.notna().to_numpy(), "fill_d": (np.minimum(a_d, qty) / qty).to_numpy(),
+            "fill_both": (np.minimum(a_d + np.where(gain >= 0, a_o, 0.0), qty) / qty).to_numpy()})
+
+
+def daily(m: pd.DataFrame, bot_legs: list[dict]) -> list[dict]:
+    """Per UTC day: the legs' saving and Deribit's cost as ``legs`` adds them (each leg's mean over the
+    day's ticks, summed over the legs), and the day's ticks."""
+    per = []
+    for leg, t in _leg_ticks(m, bot_legs):
+        t = t.assign(day=pd.to_datetime(t.tick.str.slice(0, 10)).dt.strftime("%Y-%m-%d"))
+        per.append(t.groupby("day").agg(saving=("saving", "mean"), cost=("dbt_cost", "mean"), ticks=("tick", "nunique")))
+    if not per:
+        return []
+    d = pd.concat(per).groupby(level=0).agg(saving=("saving", "sum"), cost=("cost", "sum"), ticks=("ticks", "max"))
+    return [{"day": day, "ticks": int(r.ticks), "saving_usd": round(float(r.saving), 2),
+             "dbt_cost_usd": round(float(r.cost), 2),
+             "saving_pct": round(100 * float(r.saving / r.cost), 1) if r.cost > 0 else None}
+            for day, r in d.iterrows()]
+
+
+def legs(m: pd.DataFrame, bot_legs: list[dict]) -> list[dict]:
+    """For each bot leg {instrument, side, qty}, over the ticks Deribit quotes it two-sided: what
+    Deribit's touch costs over its mid (fee plus half the spread, on the whole leg), what OKX-first
+    would save (USD), and the share of the leg the touches fill, Deribit's alone and with OKX's
+    where it is no worse after fees."""
+    out = []
+    for leg, t in _leg_ticks(m, bot_legs):
+        saving, cost = float(t.saving.mean()), float(t.dbt_cost.mean())
+        out.append({"instrument": leg["instrument"], "side": leg["side"], "qty": float(leg["qty"]),
+                    "ticks": len(t), "okx_quoted_pct": round(100 * float(t.okx_quoted.mean()), 1),
+                    "okx_better_pct": round(100 * float((t.gain > 0).mean()), 1),
+                    "saving_usd_mean": round(saving, 2), "dbt_cost_usd_mean": round(cost, 2),
+                    "saving_pct_of_dbt_cost": round(100 * saving / cost, 1) if cost > 0 else None,
+                    "touch_fill_dbt_pct": round(100 * float(t.fill_d.mean()), 1),
+                    "touch_fill_both_pct": round(100 * float(t.fill_both.mean()), 1)})
     return out
 
 
@@ -212,7 +235,7 @@ def report(df: pd.DataFrame, bot_legs: list[dict], okx_rate: float | None = None
     cost = sum(r["dbt_cost_usd_mean"] for r in lg)
     return {"from": ticks[0], "to": ticks[-1], "ticks": len(ticks),
             "crossed_pairs": int(m.crossed.sum()), "pairs_both_two_sided": int(m.two_sided_both.sum()),
-            "coverage": coverage(m), "basis": basis(m), "touch": touch(m), "edge": edge(m), "legs": lg,
+            "coverage": coverage(m), "basis": basis(m), "touch": touch(m), "edge": edge(m), "legs": lg, "daily": daily(m, bot_legs),
             "legs_saving_usd": round(saving, 2), "legs_dbt_cost_usd": round(cost, 2),
             "legs_saving_pct": round(100 * saving / cost, 1) if cost > 0 else None}
 
@@ -237,6 +260,7 @@ def markdown(r: dict) -> str:
             f"## Touch on strikes both quote (spread USD/ETH, size ETH)\n\n{table(r['touch'])}\n"
             f"## OKX's edge after fees, forward-matched (USD/ETH, > 0 = OKX better)\n\n{table(r['edge'])}\n"
             f"## The bot's legs: OKX first where cheaper after fees\n\n{table(r['legs'])}\n"
+            f"## Per day: the legs' saving\n\n{table(r.get('daily') or [])}\n"
             f"Across these legs, one of each at its size, at an average tick: Deribit's touch costs "
             f"${r['legs_dbt_cost_usd']:,.0f} over mid (fee + half spread); OKX first saves "
             f"${r['legs_saving_usd']:,.0f} of it ({r['legs_saving_pct']}%).\n\nCrossed pairs (one venue's bid over the other's ask, before fees): "

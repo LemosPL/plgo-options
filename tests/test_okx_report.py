@@ -57,6 +57,22 @@ def test_markdown_renders_every_section():
     df = pd.DataFrame([row("deribit", "2026-12-10T120000", 0.045, 10, 0.050, 10, 2000.0),
                        row("okx", "2026-12-10T120000", 0.046, 4, 0.049, 3, 2000.0)])
     md = R.markdown(R.report(df, [{"instrument": "ETH-25DEC26-2000-C", "side": "buy", "qty": 5}]))
-    for h in ("Coverage", "Basis", "Touch", "edge after fees", "bot's legs", "Crossed pairs"):
+    for h in ("Coverage", "Basis", "Touch", "edge after fees", "bot's legs", "Per day", "Crossed pairs"):
         assert h in md
     assert R.markdown({}) == "No recorded data.\n"
+
+
+def test_daily_adds_the_legs_up_per_utc_day():
+    df = pd.DataFrame([
+        row("deribit", "2026-12-10T120000", 0.045, 10, 0.050, 10, 2000.0),
+        row("okx", "2026-12-10T120000", 0.046, 4, 0.049, 3, 2000.0),     # OKX $2 cheaper on 3 ETH: $6
+        row("deribit", "2026-12-10T130000", 0.045, 10, 0.050, 10, 2000.0),
+        row("okx", "2026-12-10T130000", 0.046, 4, 0.051, 3, 2000.0),     # dearer: nothing saved
+        row("deribit", "2026-12-11T120000", 0.045, 10, 0.050, 10, 2000.0),
+        row("okx", "2026-12-11T120000", 0.046, 4, 0.049, 3, 2000.0),
+    ])
+    r = R.report(df, [{"instrument": "ETH-25DEC26-2000-C", "side": "buy", "qty": 5}])
+    d10, d11 = r["daily"]
+    assert (d10["day"], d10["ticks"], d11["day"], d11["ticks"]) == ("2026-12-10", 2, "2026-12-11", 1)
+    assert d10["saving_usd"] == pytest.approx(3.0) and d11["saving_usd"] == pytest.approx(6.0)
+    assert d10["dbt_cost_usd"] == d11["dbt_cost_usd"] == pytest.approx(5 * 5.6)
