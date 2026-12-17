@@ -902,6 +902,7 @@
               <button class="btn-template" data-strategy="short_perp">Short Perp</button>
               <button class="btn-template" data-strategy="synth_short_fwd" title="Synthetic short forward (KeyRock style): sell a call + buy a put at the same strike and expiry, zero premium. Set TP / SL on the leg.">Synth Short Fwd</button>
               <button class="btn-template" data-strategy="synth_long_fwd" title="Synthetic long forward: buy a call + sell a put at the same strike and expiry, zero premium. Set TP / SL on the leg.">Synth Long Fwd</button>
+              <button class="btn-template" data-strategy="box" title="Box spread (long): buy call K1 + sell call K2 + buy put K2 + sell put K1, one expiry. Pays exactly (K2 - K1) x qty at expiry whatever spot does - a financing trade. Flip every side for a short box (receive now, pay at expiry). Book it with Book Box Trade.">Box Spread</button>
             </div>
           </div>
           <!-- Legs table -->
@@ -975,6 +976,8 @@
             <button id="btn-send-to-sb" class="btn-primary" style="flex:1;background:linear-gradient(135deg,#d2a8ff,#8b5cf6);border-color:#8b5cf6">Send to Strategy Builder</button>
             <button id="btn-pricing-book-synf" class="btn-secondary" style="flex:1"
                     title="Book the ticked Synth Fwd (C/P) legs as trades: each becomes its call and put (zero premium) at the leg's strike and expiry, carried as a forward with the leg's TP / SL - the same booking as Trade Management's 'Booked as a call/put pair'. It then shows on Trade Management, the Forwards Monitor and the Portfolio P&amp;L curves.">Book Synthetic Forward(s)</button>
+            <button id="btn-pricing-book-box" class="btn-secondary" style="flex:1"
+                    title="Book the ticked box (4 option legs: calls and puts on two strikes, one expiry - use the Box Spread template) as 4 option trades. You give the box price or its annual rate; the four legs' premiums are the vol-surface mid premiums scaled so they net to that price.">Book Box Trade</button>
           </div>
         </div>
       </section>
@@ -4730,7 +4733,7 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=242"></script>
+<script src="/static/app.js?v=243"></script>
 <script src="/static/agents.js?v=34"></script>
 <script src="/static/risk.js?v=7"></script>
 <script src="/static/forwards.js?v=8"></script>

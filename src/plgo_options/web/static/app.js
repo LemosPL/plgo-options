@@ -862,6 +862,16 @@ function applyTemplate(name) {
     case "synth_long_fwd":
       addLeg("buy", "SYNF", r(s), "0");
       break;
+    // Box: bull call spread + bear put spread on the same two strikes = a long
+    // synthetic at K1 and a short one at K2. Pays exactly K2 - K1 at expiry
+    // whatever spot does (a financing trade). Long box: buy C K1, sell C K2,
+    // buy P K2, sell P K1.
+    case "box":
+      addLeg("buy",  "C", r(s - W), "0");
+      addLeg("sell", "C", r(s + W), "0");
+      addLeg("buy",  "P", r(s + W), "0");
+      addLeg("sell", "P", r(s - W), "0");
+      break;
   }
   renderLegs();
 
@@ -1566,6 +1576,106 @@ document.getElementById("btn-pricing-book-synf")?.addEventListener("click", asyn
     if (typeof fwReload === "function") fwReload();
     if (typeof tmLoad === "function" && typeof tmLoaded !== "undefined" && tmLoaded) tmLoad();
     if (booked.length === orders.length) alert(`Booked: ${booked.join("; ")}.`);
+  }
+});
+
+// ── Box spread ───────────────────────────────────────────────
+// Four option legs, one expiry, two strikes K1 < K2, equal size: long box =
+// buy C K1, sell C K2, buy P K2, sell P K1 (every side flipped = short box).
+// Pays exactly (K2 - K1) x qty at expiry. Returns null if the legs aren't one.
+function pricingDetectBox(ls) {
+  const opts = ls.filter(l => l.type === "C" || l.type === "P");
+  if (opts.length !== 4 || ls.length !== 4) return null;
+  const exp = opts[0].expiry, qty = parseFloat(opts[0].quantity);
+  if (opts.some(l => l.expiry !== exp || Math.abs(parseFloat(l.quantity) - qty) > 1e-9)) return null;
+  const ks = [...new Set(opts.map(l => parseFloat(l.strike)))].sort((a, b) => a - b);
+  if (ks.length !== 2 || !(qty > 0)) return null;
+  const [K1, K2] = ks;
+  const find = (t, k) => opts.find(l => l.type === t && parseFloat(l.strike) === k);
+  const c1 = find("C", K1), c2 = find("C", K2), p1 = find("P", K1), p2 = find("P", K2);
+  if (!c1 || !c2 || !p1 || !p2) return null;
+  const long = c1.side === "buy" && c2.side === "sell" && p2.side === "buy" && p1.side === "sell";
+  const short = c1.side === "sell" && c2.side === "buy" && p2.side === "sell" && p1.side === "buy";
+  if (!long && !short) return null;
+  return { long, K1, K2, qty, expiry: exp, legs: [c1, c2, p2, p1], payoff: (K2 - K1) * qty };
+}
+
+document.getElementById("btn-pricing-book-box")?.addEventListener("click", async () => {
+  const box = pricingDetectBox(pricingActiveLegs());
+  if (!box) {
+    alert("The ticked legs aren't a box: it needs exactly 4 option legs on one expiry and two strikes, equal size - " +
+          "buy C K1, sell C K2, buy P K2, sell P K1 (long box) or every side flipped (short box). Use the Box Spread template.");
+    return;
+  }
+  if (!(await pricingEnsureSpot())) return;
+  const spot = ethSpot;
+  const smile = getSmileForExpiry(box.expiry);
+  const maturity = pricingExpiryIso(box.expiry);
+  if (!smile || !maturity) { alert(`Can't price / read the expiry ${box.expiry}.`); return; }
+  const dte = Math.max(smile.dte, 0), T = dte / 365.25;
+  // Vol-surface mid premium per contract for each leg (r = 0: they net to K2 - K1).
+  const mids = box.legs.map(l => {
+    const K = parseFloat(l.strike), iv = lookupSmileIv(box.expiry, K);
+    return pricerBs(spot, K, T, 0, (iv ?? 80) / 100, l.type);
+  });
+  const perUnit = box.K2 - box.K1;          // paid at expiry per unit (long box receives it)
+  const fmt = v => v.toLocaleString(undefined, { maximumFractionDigits: currentAsset === "FIL" ? 6 : 2 });
+  const ans = prompt(
+    `${box.long ? "LONG box (you pay now, receive at expiry)" : "SHORT box (you receive now, pay at expiry)"}: ` +
+    `${fmt(box.qty)} x ${currentAsset} ${box.K1} / ${box.K2}, expiry ${maturity} (${dte}d).\n` +
+    `Pays ${fmt(perUnit)} per unit at expiry = $${fmt(box.payoff)} in total.\n\n` +
+    `Enter the box PRICE per unit (e.g. ${fmt(perUnit * 0.99)}), or an annual RATE with % (e.g. 5%). ` +
+    `Blank = ${fmt(perUnit)} (0% rate).`, "");
+  if (ans === null) return;
+  let price = perUnit;
+  const a = ans.trim();
+  if (a.endsWith("%")) {
+    const rate = parseFloat(a) / 100;
+    if (!Number.isFinite(rate)) { alert("Couldn't read that rate."); return; }
+    price = perUnit / (1 + rate * dte / 365);
+  } else if (a) {
+    price = parseFloat(a.replace(/,/g, ""));
+    if (!(price > 0)) { alert("Couldn't read that price."); return; }
+  }
+  const rate = dte > 0 ? (perUnit / price - 1) * 365 / dte * 100 : 0;
+  // Scale the mid premiums so the four net to the box price per unit.
+  const dirOf = l => (l.side === "buy" ? 1 : -1);
+  const netMid = box.legs.reduce((s, l, i) => s + dirOf(l) * mids[i], 0) * (box.long ? 1 : -1);
+  const scale = netMid > 0 ? price / netMid : 1;
+  const prem = mids.map(m => m * scale);
+  const key = (box.legs[0].counterparty || (document.getElementById("cpty-pricing-select") || {}).value || "").toLowerCase();
+  const cp = (prompt("Counterparty:", PRICING_BOOK_CPTY_NAMES[key] || (CPTY_PRICING[key] && CPTY_PRICING[key].name) || "") || "").trim();
+  if (!cp) return;
+  const ref = (prompt("Trade reference (optional):", "") ?? "").trim();
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const lines = box.legs.map((l, i) =>
+    `${l.side.toUpperCase()} ${fmt(box.qty)} ${l.type === "C" ? "Call" : "Put"} ${l.strike} @ $${fmt(prem[i])}`);
+  const net = price * box.qty;
+  if (!confirm(`Book ${box.long ? "LONG" : "SHORT"} box with ${cp}, trade date ${today}, expiry ${maturity}:\n\n${lines.join("\n")}\n\n` +
+               `Net premium: ${box.long ? "PAY" : "RECEIVE"} $${fmt(net)} now (${fmt(price)} per unit); ` +
+               `${box.long ? "receive" : "pay"} $${fmt(box.payoff)} at expiry. Implied rate ${rate.toFixed(2)}% a year.`)) return;
+  const booked = [];
+  try {
+    for (let i = 0; i < box.legs.length; i++) {
+      const l = box.legs[i], K = parseFloat(l.strike);
+      const signedPer = (l.side === "sell" ? 1 : -1) * prem[i];   // + received, - paid
+      const t = await post("/api/trades/", {
+        asset: currentAsset, counterparty: cp, trade_id: ref, trade_date: today,
+        side: l.side === "buy" ? "Buy" : "Sell", option_type: l.type === "C" ? "Call" : "Put",
+        instrument: `${currentAsset}-${box.expiry}-${K}-${l.type}`, expiry: maturity, strike: K,
+        ref_spot: spot, pct_otm: spot > 0 ? (K / spot - 1) * 100 : 0, qty: box.qty,
+        notional_mm: box.qty * spot / 1e6, premium_per: signedPer, premium_usd: signedPer * box.qty,
+      });
+      booked.push(t.id);
+    }
+  } catch (e) {
+    alert(`Booked ${booked.length} of 4 legs (ids ${booked.join(", ") || "none"}) before an error - check Trade Management.\n${e.message}`);
+  }
+  if (booked.length) {
+    if (typeof tmInvalidatePortfolio === "function") tmInvalidatePortfolio();
+    if (typeof tmLoad === "function" && typeof tmLoaded !== "undefined" && tmLoaded) tmLoad();
+    if (booked.length === 4) alert(`Box booked: trades #${booked.join(", #")}.`);
   }
 });
 
