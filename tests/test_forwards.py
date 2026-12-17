@@ -530,3 +530,18 @@ def test_option_pair_curves_stop_at_synthetic_levels():
     assert out[0]["call_id"] == 1 and out[0]["stop_loss"] == 3500.0
     # No levels set: curves untouched.
     assert _clip_synthetic_levels([other], [{**syn[0], "key": "syn:9-9"}], levels, ladder) == []
+
+
+def test_forwards_left_out_of_the_monitor_pnl(monkeypatch):
+    _with_db(monkeypatch, spot=1.0)
+    a = _book()
+    db = asyncio.run(route.get_db())
+    r = asyncio.run(route.set_pnl_exclusions(route.PnlExcludeIn(asset="FIL", keys=[f"fwd:{a['id']}", "junk"]), REQ))
+    assert r["excluded"] == [f"fwd:{a['id']}"]
+    mon = asyncio.run(route.build_monitor("FIL", 1.0, today=date(2026, 10, 28)))
+    assert mon["pnl_excluded"] == [f"fwd:{a['id']}"]
+    assert len(mon["positions"]) == 1                 # display only: still in the book
+    r = asyncio.run(route.set_pnl_exclusions(route.PnlExcludeIn(asset="FIL", keys=[f"fwd:{a['id']}"], excluded=False), REQ))
+    assert r["excluded"] == []
+    with pytest.raises(HTTPException):
+        asyncio.run(route.set_pnl_exclusions(route.PnlExcludeIn(asset="FIL", keys=["junk"]), REQ))

@@ -37,6 +37,29 @@
   let legsAll = [];        // every open booked forward leg (pairing form)
   let tab = "open";
   let pairPrefill = null;  // {asset, a, b} from a card's "mark closed"
+  // Forwards left out of the P&L by hand ("ASSET|fwd:<id>" / "ASSET|syn:<c>-<p>"),
+  // saved server-side (/api/forwards/pnl-exclusions). Display only.
+  let excluded = new Set();
+  const exKey = (a, k) => `${a}|${k}`;
+  // The forward keys behind a card: a netted card is all its legs.
+  const cardKeys = (p) => p.kind === "net" ? p.legData.map((l) => l.key) : [p.key];
+  const cardOut = (p) => cardKeys(p).every((k) => excluded.has(exKey(p.asset, k)));
+  const cardPartOut = (p) => !cardOut(p) && cardKeys(p).some((k) => excluded.has(exKey(p.asset, k)));
+  const tripOut = (t) => excluded.has(exKey(t.asset, "fwd:" + t.open_id)) || excluded.has(exKey(t.asset, "fwd:" + t.close_id));
+  const settledOut = (r) => excluded.has(exKey(r.asset, "fwd:" + r.id));
+  // Open MTM counted in the P&L: each leg of a net card on its own.
+  const openIn = (p) => p.kind === "net"
+    ? p.legData.reduce((t, l) => t + (excluded.has(exKey(p.asset, l.key)) ? 0 : l.mtm), 0)
+    : (excluded.has(exKey(p.asset, p.key)) ? 0 : p.mtm);
+  async function setExcluded(asset, keys, out) {
+    try {
+      const r = await api("POST", "/api/forwards/pnl-exclusions", { asset, keys, excluded: out });
+      for (const k of keys) excluded.delete(exKey(asset, k));
+      for (const k of r.excluded) excluded.add(exKey(asset, k));
+      status(out ? "Removed from the P&L." : "Back in the P&L.");
+      renderAll();
+    } catch (e) { status("Not saved: " + e.message, true); }
+  }
   const baseTitle = document.title;
 
   async function api(method, url, body) {
@@ -124,10 +147,15 @@
   function pnlLine() {
     const parts = [];
     const tot = { open: 0, closed: 0, settled: 0 };
+    let nOut = 0;
     for (const a of ASSETS) {
       const s = books[a]?.summary;
       if (!s) continue;
-      const o = s.open_mtm ?? s.mtm ?? 0, c = s.realised_closed || 0, st = s.realised_settled || 0;
+      // Same sums as the server's summary, less what was removed by hand.
+      const o = positions.filter((p) => p.asset === a).reduce((t, p) => t + openIn(p), 0);
+      const c = closedAll.filter((t) => t.asset === a && !tripOut(t)).reduce((t2, t) => t2 + t.realised_usd, 0);
+      const st = settledAll.filter((r) => r.asset === a && !settledOut(r)).reduce((t, r) => t + (r.settled_pnl_usd || 0), 0);
+      nOut += [...excluded].filter((k) => k.startsWith(a + "|")).length;
       tot.open += o; tot.closed += c; tot.settled += st;
       if (!s.count && !c && !st) continue;
       parts.push(`<span class="fm-pnl-a"><b>${a}</b> open <span style="${sign(o)}">${usdK(o)}</span>
@@ -137,7 +165,15 @@
     const T = tot.open + tot.closed + tot.settled;
     $("fm-pnl").innerHTML = `<span class="fm-pnl-h">P&amp;L</span>${parts.join('<span class="fm-pnl-sep">|</span>')}
       <span class="fm-pnl-tot">Total <b style="${sign(T)}">${usd(T)}</b>
-      <span class="optv3-muted" title="Open = MTM of what is still open at live spot; closed = gains locked by offsetting trades, paid at maturity; settled = cash already fixed">(open ${usdK(tot.open)} · locked ${usdK(tot.closed + tot.settled)})</span></span>`;
+      <span class="optv3-muted" title="Open = MTM of what is still open at live spot; closed = gains locked by offsetting trades, paid at maturity; settled = cash already fixed">(open ${usdK(tot.open)} · locked ${usdK(tot.closed + tot.settled)})</span>
+      ${nOut ? ` <span class="fw-lv fw-lv-watch" title="Removed by hand from this P&amp;L (Remove from P&amp;L on a card, or the In P&amp;L box on the Closed tab). Display only: they stay in the book, the curves and collateral.">${nOut} forward${nOut > 1 ? "s" : ""} removed</span> <button class="btn-secondary" id="fm-pnl-restore" style="width:auto;padding:0 .45rem;font-size:.72rem">put all back</button>` : ""}</span>`;
+    const $r = $("fm-pnl-restore");
+    if ($r) $r.onclick = async () => {
+      for (const a of ASSETS) {
+        const keys = [...excluded].filter((k) => k.startsWith(a + "|")).map((k) => k.slice(a.length + 1));
+        if (keys.length) await setExcluded(a, keys, false);
+      }
+    };
   }
 
   // ── ladder: target ← entry / spot → stop on one price scale ──────
@@ -228,9 +264,10 @@
         ? ` <span class="optv3-muted" title="Net premium ${usd(p.net_premium_usd)}">(all-in ${px(p.asset, p.effective_price)})</span>` : "";
       const st = p.levels.status;
       const edge = st === "stop_hit" ? "fm-card-stop" : st === "target_hit" ? "fm-card-target" : st.startsWith("near") ? "fm-card-near" : "";
-      return `<section class="card fm-card ${edge} ${k === selected ? "fm-card-sel" : ""}" data-key="${esc(k)}">
+      const out = cardOut(p), part = cardPartOut(p);
+      return `<section class="card fm-card ${edge} ${k === selected ? "fm-card-sel" : ""}${out ? " fm-card-out" : ""}" data-key="${esc(k)}">
         <div class="fm-card-top">
-          <div><span class="fm-asset">${p.asset}</span> <b>${esc(p.counterparty)}</b> ${kind}</div>
+          <div><span class="fm-asset">${p.asset}</span> <b>${esc(p.counterparty)}</b> ${kind}${out ? ` <span class="fw-lv fw-lv-watch" title="Left out of the P&amp;L line above (display only)">not in P&amp;L</span>` : part ? ` <span class="fw-lv fw-lv-watch" title="Some of this position's legs are left out of the P&amp;L line">partly out of P&amp;L</span>` : ""}</div>
           <div>${pill(st)}</div>
         </div>
         <div class="fm-card-mid">
@@ -249,6 +286,7 @@
         ${k === editing ? editor(p) : `<div class="fm-card-btns">
           <button class="btn-secondary" data-act="edit" style="width:auto">${p.stop_loss || p.take_profit ? "Edit levels" : "Set levels"}</button>
           <button class="btn-secondary" data-act="chart" style="width:auto">${k === selected ? "On chart ↓" : "Show on chart"}</button>
+          <button class="btn-secondary" data-act="pnlout" style="width:auto" title="${out ? "Count this position in the P&amp;L line again" : "Leave this position out of the P&amp;L line (open MTM, its round trips and, once settled, its settled P&amp;L). Display only: it stays in the book, the curves and collateral."}">${out ? "Back in P&amp;L" : "Remove from P&amp;L"}</button>
           ${p.kind === "synthetic" && p.leg_ids && p.leg_ids.length === 2 ? `<button class="btn-secondary" data-act="convert" style="width:auto" title="Book this call/put pair as the forward it is: the two option legs leave the options book (reversible)">Convert to forward</button>` : ""}
           ${p.kind === "net" || p.kind === "forward" ? `<button class="btn-secondary" data-act="markclosed" style="width:auto" title="${p.kind === "net" ? "Tick a buy and a sell leg above, then mark them as a closed round trip" : "Pair this forward with the trade that closed it"}">Mark closed…</button>` : ""}</div>`}
       </section>`;
@@ -341,7 +379,7 @@
   // ── closed tab ─────────────────────────────────────────────────
   function closedTable() {
     const rows = closedAll.slice().sort((x, y) => y.close_date.localeCompare(x.close_date) || y.close_id - x.close_id);
-    const tot = rows.reduce((s2, t) => s2 + t.realised_usd, 0);
+    const tot = rows.reduce((s2, t) => s2 + (tripOut(t) ? 0 : t.realised_usd), 0);
     const opt = (t) => Object.keys(REASON).map((r) => `<option value="${r}" ${r === t.reason ? "selected" : ""}>${REASON[r][0]}</option>`).join("");
     $("fm-closed").innerHTML = rows.length ? `<table class="pf-table fw-table">
       <thead><tr><th>Closed</th><th>Asset</th><th style="text-align:left">Counterparty</th><th>Maturity</th>
@@ -354,7 +392,7 @@
         <td style="text-align:left">#${t.open_id} <span style="color:${sh ? "var(--red)" : "var(--green)"}">${sh ? "Sell" : "Buy"}</span> @ ${px(a, t.open_price)} <span class="optv3-muted">${maturityText(t.open_date)}</span></td>
         <td style="text-align:left">#${t.close_id} <span style="color:${sh ? "var(--green)" : "var(--red)"}">${sh ? "Buy" : "Sell"}</span> @ ${px(a, t.close_price)}
           ${t.take_profit || t.stop_loss ? `<span class="optv3-muted" title="Levels on the opening leg">(TP ${t.take_profit ? px(a, t.take_profit) : "—"} / SL ${t.stop_loss ? px(a, t.stop_loss) : "—"})</span>` : ""}</td>
-        <td class="num">${fmt(t.qty)}</td><td class="num" style="${sign(t.realised_usd)}">${usd(t.realised_usd)}</td>
+        <td class="num">${fmt(t.qty)}</td><td class="num" style="${sign(t.realised_usd)}${tripOut(t) ? ";opacity:.45;text-decoration:line-through" : ""}" title="${tripOut(t) ? "One of its legs is removed from the P&amp;L" : ""}">${usd(t.realised_usd)}</td>
         <td>${reasonPill(t.reason)} <select class="fm-reason" title="Change the trigger (saves this pair as picked by hand)">${opt(t)}</select></td>
         <td class="optv3-muted" style="white-space:nowrap">${t.source === "manual" ? `picked <button class="btn-secondary fm-unpair" style="width:auto;padding:0 .4rem" title="Back to automatic matching">unpair</button>` : "auto"}</td></tr>`; }).join("")}
       </tbody><tfoot><tr><td colspan="7" style="text-align:left">${rows.length} round trip${rows.length > 1 ? "s" : ""}</td>
@@ -391,13 +429,13 @@
 
   function settledTable() {
     const rows = settledAll.slice().sort((x, y) => String(y.settled_at || "").localeCompare(String(x.settled_at || "")));
-    const tot = rows.reduce((s2, r) => s2 + (r.settled_pnl_usd || 0), 0);
-    $("fm-settled").innerHTML = rows.length ? `<table class="pf-table fw-table"><thead><tr><th>Maturity</th><th>Asset</th><th style="text-align:left">Counterparty</th>
+    const tot = rows.reduce((s2, r) => s2 + (settledOut(r) ? 0 : (r.settled_pnl_usd || 0)), 0);
+    $("fm-settled").innerHTML = rows.length ? `<table class="pf-table fw-table"><thead><tr><th title="Counted in the P&amp;L line (untick to leave it out; display only)">In P&amp;L</th><th>Maturity</th><th>Asset</th><th style="text-align:left">Counterparty</th>
       <th>Side</th><th class="num">Qty</th><th class="num">Forward</th><th class="num" title="Fixing price, or the close price for a forward closed early">Fixing / close</th><th class="num">P&amp;L</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td>${maturityText(r.maturity_date)}${r.status === "closed" ? ` <span class="tm-fwd-badge" title="Closed ${esc(String(r.settled_at || "").slice(0, 10))} before maturity">closed</span>` : ""}</td><td><span class="fm-asset">${r.asset}</span></td><td style="text-align:left">${esc(r.counterparty)}</td>
+      ${rows.map((r) => `<tr style="${settledOut(r) ? "opacity:.5" : ""}"><td><input type="checkbox" class="fm-settled-in" data-asset="${r.asset}" data-id="${r.id}" ${settledOut(r) ? "" : "checked"}></td><td>${maturityText(r.maturity_date)}${r.status === "closed" ? ` <span class="tm-fwd-badge" title="Closed ${esc(String(r.settled_at || "").slice(0, 10))} before maturity">closed</span>` : ""}</td><td><span class="fm-asset">${r.asset}</span></td><td style="text-align:left">${esc(r.counterparty)}</td>
         <td>${r.side === "buy" ? "Buy" : "Sell"}</td><td class="num">${fmt(r.qty)}</td><td class="num">${px(r.asset, r.forward_price)}</td>
         <td class="num">${px(r.asset, r.fixing_price)}</td><td class="num" style="${sign(r.settled_pnl_usd)}">${usd(r.settled_pnl_usd)}</td></tr>`).join("")}
-      </tbody><tfoot><tr><td colspan="7" style="text-align:left">${rows.length} settled</td><td class="num" style="${sign(tot)};font-weight:700">${usd(tot)}</td></tr></tfoot></table>`
+      </tbody><tfoot><tr><td colspan="8" style="text-align:left">${rows.length} settled${rows.some(settledOut) ? ` · ${rows.filter(settledOut).length} left out of the P&amp;L` : ""}</td><td class="num" style="${sign(tot)};font-weight:700">${usd(tot)}</td></tr></tfoot></table>`
       : `<div class="optv3-muted" style="padding:.5rem">Nothing settled or closed yet. Close a forward (Trades, Portfolio P&L) or settle it at its maturity fixing.</div>`;
   }
 
@@ -490,6 +528,7 @@
     books = {};
     positions = [];
     closedAll = []; settledAll = []; legsAll = [];
+    excluded = new Set();
     let embedded = 0;
     res.forEach((r, i) => {
       const a = ASSETS[i];
@@ -500,6 +539,7 @@
       closedAll.push(...(r.value.closed || []));
       settledAll.push(...(r.value.settled || []).map((x) => ({ ...x, asset: a })));
       legsAll.push(...(r.value.forward_legs || []).map((x) => ({ ...x, asset: a })));
+      for (const k of r.value.pnl_excluded || []) excluded.add(exKey(a, k));
     });
     positions = netForwards(positions);
     positions.sort((x, y) => (RANK[x.levels.status] ?? 9) - (RANK[y.levels.status] ?? 9)
@@ -588,6 +628,11 @@
     if (act === "clear") return save(k, true);
     if (act === "edit") { editing = k; positionCards(); document.querySelector(`#fm-positions .fm-card[data-key="${CSS.escape(k)}"] [data-f="sl"]`)?.focus(); return; }
     if (act === "cancel") { editing = null; positionCards(); schedule(); return; }
+    if (act === "pnlout") {
+      const p = positions.find((x) => pk(x) === k);
+      if (p) await setExcluded(p.asset, cardKeys(p), !cardOut(p));
+      return;
+    }
     if (act === "convert") {
       const p = positions.find((x) => pk(x) === k);
       if (!confirm(`Convert ${label(p)} (${p.legs.join(" + ")}) into a forward?
@@ -619,6 +664,10 @@ The two option legs leave the options book (Trades, Deals, greeks, optimizer) an
       positionCards(); priceChart();
       if (act === "chart") $("fm-price-chart").scrollIntoView({ behavior: "smooth", block: "center" });
     }
+  });
+  $("fm-settled")?.addEventListener("change", (ev) => {
+    const cb = ev.target.closest(".fm-settled-in"); if (!cb) return;
+    setExcluded(cb.dataset.asset, ["fwd:" + cb.dataset.id], !cb.checked);
   });
   $("fm-tabs")?.addEventListener("click", (ev) => { const b = ev.target.closest(".fm-tab"); if (b) showTab(b.dataset.tab); });
   $("fm-closed")?.addEventListener("change", async (ev) => {

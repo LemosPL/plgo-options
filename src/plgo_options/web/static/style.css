@@ -1882,6 +1882,8 @@ tr.tm-row-forward td { background: rgba(163, 113, 247, .05); }
 .fm-card { margin:0; cursor:pointer; border-left:4px solid var(--border); display:flex; flex-direction:column; gap:.6rem; }
 .fm-card:hover { border-color:var(--accent); }
 .fm-card-sel { box-shadow:0 0 0 1px var(--accent) inset; }
+.fm-card-out { opacity:.55; }
+.fm-card-out:hover { opacity:.85; }
 .fm-card-stop { border-left-color:var(--red); }
 .fm-card-target { border-left-color:var(--green); }
 .fm-card-near { border-left-color:var(--orange); }

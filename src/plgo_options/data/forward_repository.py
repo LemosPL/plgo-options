@@ -86,7 +86,36 @@ CREATE TABLE IF NOT EXISTS forward_closes (
 """
 
 
+# Forwards left out of the Forwards Monitor P&L (open MTM, round trips, settled)
+# by hand: key "fwd:<id>" (a booked forward, open or settled) or
+# "syn:<call>-<put>" (a synthetic still carried as options). Display only - the
+# forwards stay in the book, the curves and collateral.
+FORWARD_PNL_EXCLUDE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS forward_pnl_exclusions (
+    key TEXT PRIMARY KEY,
+    asset TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)"""
+
+
+async def list_pnl_exclusions(db, asset: str) -> list[str]:
+    cur = await db.execute("SELECT key FROM forward_pnl_exclusions WHERE asset = ? ORDER BY key", (asset.upper(),))
+    return [r[0] for r in await cur.fetchall()]
+
+
+async def set_pnl_exclusions(db, asset: str, keys: list[str], excluded: bool, user: str) -> None:
+    for k in keys:
+        if excluded:
+            await db.execute("INSERT OR IGNORE INTO forward_pnl_exclusions (key, asset, created_by) VALUES (?, ?, ?)",
+                             (k, asset.upper(), user))
+        else:
+            await db.execute("DELETE FROM forward_pnl_exclusions WHERE key = ?", (k,))
+    await db.commit()
+
+
 async def ensure_tables(db) -> None:
+    await db.execute(FORWARD_PNL_EXCLUDE_SCHEMA)
     await db.execute(FORWARD_TRADES_SCHEMA)
     cur = await db.execute("PRAGMA table_info(forward_trades)")
     if "source_legs" not in {r[1] for r in await cur.fetchall()}:

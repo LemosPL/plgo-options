@@ -4,6 +4,7 @@ forwards (pricing/forwards.py), and the forward book every risk view reads
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
@@ -573,7 +574,31 @@ async def build_monitor(asset: str, spot: float, today: date | None = None,
     return {"asset": a, "spot": spot, "near_pct": fwd.NEAR_PCT, "positions": out, "summary": summary,
             "closed": trips, "invalid_closes": invalid, "settled": settled, "forward_legs": open_legs,
             "embedded_synthetics": embedded_count, "include_embedded": include_embedded,
+            # Keys left out of the Monitor's P&L by hand (see /pnl-exclusions).
+            "pnl_excluded": await repo.list_pnl_exclusions(db, a),
             "as_of": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+class PnlExcludeIn(BaseModel):
+    asset: str
+    keys: list[str]          # "fwd:<id>" / "syn:<call>-<put>"
+    excluded: bool = True    # False = put back in the P&L
+
+
+@router.post("/pnl-exclusions")
+async def set_pnl_exclusions(body: PnlExcludeIn, request: Request):
+    """Leave forwards out of (or put them back in) the Forwards Monitor P&L.
+    Display only: the forwards stay in the book, curves and collateral."""
+    a = body.asset.upper()
+    if a not in ASSETS:
+        raise HTTPException(status_code=400, detail=f"asset must be one of {ASSETS}")
+    keys = [k.strip() for k in body.keys if re.fullmatch(r"(fwd:\d+|syn:\d+-\d+)", k.strip())]
+    if not keys:
+        raise HTTPException(status_code=400, detail="no valid keys (fwd:<id> or syn:<call>-<put>)")
+    db = await get_db()
+    await repo.ensure_tables(db)
+    await repo.set_pnl_exclusions(db, a, keys, body.excluded, _user(request))
+    return {"asset": a, "excluded": await repo.list_pnl_exclusions(db, a)}
 
 
 class LevelsIn(BaseModel):
