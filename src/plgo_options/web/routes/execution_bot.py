@@ -14,6 +14,7 @@ People-facing:
     GET  /api/execution-bot/rfq/{id}             its state and the quotes on our side, as what we pay
     POST /api/execution-bot/rfq/{id}/{action}    accept (whole amount at our limit, fill-or-kill) | cancel
     POST /api/execution-bot/orders/batch         create several (the reviewed preview)
+    GET  /api/execution-bot/routing              routed legs' fills against the other exchange's price
     GET  /api/execution-bot/orders/{id}          the order, its ticks and fills
     GET  /api/execution-bot/markouts             how the market moved 5 s to 1 h after the fills (vol points)
     GET  /api/execution-bot/costs                each leg's fill cost vs the spline, the mark and the mid
@@ -415,6 +416,12 @@ async def clear_halt(mode: Literal["testnet", "live", "okx_testnet", "okx_live"]
 @router.get("/costs")
 async def costs(limit: int = 50):
     return {"legs": await store.leg_costs(limit)}
+
+
+@router.get("/routing")
+async def routing(mode: Literal["paper", "testnet", "live"] | None = None):
+    """What routing saved on routed legs' fills, against the other exchange's best price at each fill."""
+    return await store.routing_summary(mode)
 
 
 @router.get("/markouts")

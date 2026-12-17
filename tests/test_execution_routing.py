@@ -208,3 +208,40 @@ def test_a_routed_batch_pairs_each_leg_both_venues_list_and_hedges_on_both_perps
         await routes.act(pair[1], "cancel")
         assert {x["status"] for x in await store.orders_by_id(pair)} == {"cancelled"}
     run(body)
+
+
+def test_each_routed_fill_keeps_the_other_venues_price_and_the_summary_adds_them(tmp_path, monkeypatch):
+    run = _db(tmp_path, "route_saving.db")
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(-2.0)}                # Deribit $1.58 a contract, OKX $0.58 before the hedge
+
+    async def okx_books(names):
+        return {NAME: _okx_book(1.0)}
+
+    async def body():
+        perp_fn = _perps(monkeypatch, 2300.0, 2300.5)  # OKX's perp $0.50 over: buying on OKX hedges better there
+        dbt, okx = await _pair()
+        await bot.run_tick(NOW + 60, books, _off, perp_fn=perp_fn, okx_books_fn=okx_books)
+        (f,) = (await store.order_detail(okx))["fills"]
+        fill = await _fill_row(f["id"])
+        assert fill["alt_venue"] == "deribit" and fill["alt_cost_usd"] == pytest.approx(1.58, abs=0.02)
+        assert fill["adj_usd"] < 0                                              # -delta x $0.50
+        s = await store.routing_summary()
+        (leg,) = s["legs"]
+        own = fill["cost_usd"] + fill["adj_usd"]
+        assert leg["group"] == dbt and leg["filled"] == {"deribit": 0.0, "okx": 12.0} and leg["compared_qty"] == 12
+        assert leg["saving_usd"] == pytest.approx(12 * (fill["alt_cost_usd"] - own), abs=0.01) and leg["saving_usd"] > 12
+        t = s["total"]
+        assert t["legs"] == 1 and t["saving_usd"] == leg["saving_usd"] and t["filled"]["okx"] == 12
+        assert t["saving_pct"] == pytest.approx(100 * t["saving_usd"] / t["alt_cost_usd"], abs=0.1)
+        assert (await store.routing_summary("testnet"))["total"]["legs"] == 0   # by mode: this one is paper
+        assert (await routes.routing(None))["total"]["legs"] == 1
+    run(body)
+
+
+async def _fill_row(fid: int) -> dict:
+    db = await store.get_db()
+    cur = await db.execute("SELECT cost_usd, alt_venue, alt_cost_usd, adj_usd FROM exec_fills WHERE id = ?", (fid,))
+    cost, venue, alt, adj = await cur.fetchone()
+    return {"cost_usd": cost, "alt_venue": venue, "alt_cost_usd": alt, "adj_usd": adj}

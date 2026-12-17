@@ -294,15 +294,31 @@
       <td style="text-align:left;color:var(--muted)">${esc(r.detail)}</td></tr>`).join("");
   }
 
+  // Routed legs' fills, each against the other exchange's best price when it was taken (store.routing_summary)
+  function routingLine2(rt) {
+    const el = $("xb-routing");
+    if (!el) return;
+    const t = rt && rt.total;
+    if (!t || !t.legs) { el.innerHTML = ""; return; }
+    const by = rt.legs.slice(0, 8).map((l) => `${esc(l.instrument)} ${l.side} (${l.mode}, pair #${l.group}): `
+      + `${fq(l.filled.deribit)} on Deribit, ${fq(l.filled.okx)} on OKX`
+      + (l.compared_qty ? `, ${usd(l.saving_usd, 0)} saved` : "")).join("<br>");
+    el.innerHTML = `<b>Routed legs:</b> ${t.legs} leg(s), ${fq(t.filled.deribit)} filled on Deribit and ${fq(t.filled.okx)} on OKX. `
+      + (t.compared_qty ? `Against the other exchange's best price at each fill, routing saved <b>${usd(t.saving_usd, 0)}</b>`
+        + (t.saving_pct != null ? ` (${fmt(t.saving_pct, 1)}% of ${usd(t.alt_cost_usd, 0)})` : "") + ` on ${fq(t.compared_qty)} contracts.` : "")
+      + `<div style="color:var(--muted);margin-top:.25rem">${by}</div>`;
+  }
+
   async function load() {
     ["xb-r-hours", "xb-n-hours"].forEach((id) => deadlineHint(id));
     try {
-      const [st, os, cs] = await Promise.all([api("GET", "/api/execution-bot/status"), api("GET", "/api/execution-bot/orders"),
-        api("GET", "/api/execution-bot/costs")]);
+      const [st, os, cs, rt] = await Promise.all([api("GET", "/api/execution-bot/status"), api("GET", "/api/execution-bot/orders"),
+        api("GET", "/api/execution-bot/costs"), api("GET", "/api/execution-bot/routing").catch(() => null)]);
       header(st);
       rows(os.orders);
       restButton(os.orders);
       costs(cs.legs);
+      routingLine2(rt);
       await Promise.all([detail(), markoutsLoad()]);
     } catch (e) {
       status("Load failed: " + e.message, true);

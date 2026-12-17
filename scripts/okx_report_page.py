@@ -46,6 +46,18 @@ def routed(db: Path) -> dict:
             out[f"routed_fills_{venue}_eth"] = round(float(qty or 0), 2)
     except sqlite3.OperationalError:
         pass
+    # each routed fill against the other exchange's best price when it was taken (store.routing_summary)
+    out |= {"routed_compared_eth": 0.0, "routed_saving_usd": 0.0, "routed_alt_cost_usd": 0.0, "routed_saving_pct": None}
+    try:
+        q, saving, alt = con.execute(
+            "SELECT sum(f.qty), sum(f.qty * (f.alt_cost_usd - f.cost_usd - coalesce(f.adj_usd, 0))),"
+            " sum(f.qty * f.alt_cost_usd) FROM exec_fills f JOIN exec_orders o ON o.id = f.order_id"
+            " WHERE o.route_group IS NOT NULL AND f.alt_cost_usd IS NOT NULL").fetchone()
+        out |= {"routed_compared_eth": round(q or 0.0, 2), "routed_saving_usd": round(saving or 0.0, 2),
+                "routed_alt_cost_usd": round(alt or 0.0, 2),
+                "routed_saving_pct": round(100 * saving / alt, 1) if alt and alt > 0 else None}
+    except sqlite3.OperationalError:   # a database from before routed fills kept the other exchange's price
+        pass
     con.close()
     return out
 

@@ -105,6 +105,11 @@ async def init_exec_tables() -> None:
     for col in ("mark_usd", "mid_usd"):
         if col not in have:
             await db.execute(f"ALTER TABLE exec_fills ADD COLUMN {col} REAL")
+    # a routed fill (17 Dec 2026): the other exchange's cost at the touch when it was taken, per contract, its
+    # hedge correction included, and this fill's own correction (OKX's: bot.hedge_adj_usd); routing_summary
+    for col, kind in (("alt_venue", "TEXT"), ("alt_cost_usd", "REAL"), ("adj_usd", "REAL")):
+        if col not in have:
+            await db.execute(f"ALTER TABLE exec_fills ADD COLUMN {col} {kind}")
     # Block RFQ legs next to the bot's orders (13 Nov 2026)
     cur = await db.execute("PRAGMA table_info(exec_orders)")
     have = {r[1] for r in await cur.fetchall()}
@@ -251,6 +256,39 @@ async def add_tick(oid: int, ts: float, action: str, *, theta_vp=None, theta_usd
     await db.commit()
 
 
+async def routing_summary(mode: str | None = None) -> dict[str, Any]:
+    """What routing saved on the fills of routed legs (Routing in bot.py): per leg (route group) and in all,
+    each fill's cost per contract (its hedge correction included) against the other exchange's at the touch
+    when it was taken. Fills with no price on the other exchange are counted, not compared. The other
+    exchange's touch prices only its best level, so a fill larger than that is compared kindly to it."""
+    db = await get_db()
+    sql = ("SELECT o.route_group, o.instrument, o.side, o.mode, o.venue, f.qty, f.cost_usd, f.adj_usd, f.alt_venue,"
+           " f.alt_cost_usd, f.ts FROM exec_fills f JOIN exec_orders o ON o.id = f.order_id"
+           " WHERE o.route_group IS NOT NULL" + (" AND o.mode = ?" if mode else "") + " ORDER BY f.ts")
+    cur = await db.execute(sql, (mode,) if mode else ())
+    legs: dict[int, dict[str, Any]] = {}
+    for g, inst, side, md, venue, qty, cost, adj, alt_venue, alt_cost, ts in await cur.fetchall():
+        leg = legs.setdefault(g, {"group": g, "instrument": inst, "side": side, "mode": md,
+                                  "filled": {"deribit": 0.0, "okx": 0.0}, "compared_qty": 0.0,
+                                  "cost_usd": 0.0, "alt_cost_usd": 0.0, "saving_usd": 0.0, "last_ts": ts})
+        leg["filled"][venue] = round(leg["filled"].get(venue, 0.0) + qty, 6)
+        leg["last_ts"] = ts
+        if alt_cost is not None:
+            own = cost + (adj or 0.0)
+            leg["compared_qty"] = round(leg["compared_qty"] + qty, 6)
+            leg["cost_usd"] += qty * own
+            leg["alt_cost_usd"] += qty * alt_cost
+            leg["saving_usd"] += qty * (alt_cost - own)
+    out = sorted(legs.values(), key=lambda x: -x["last_ts"])
+    for leg in out:
+        for k in ("cost_usd", "alt_cost_usd", "saving_usd"):
+            leg[k] = round(leg[k], 2)
+    total = {k: round(sum(x[k] for x in out), 2) for k in ("cost_usd", "alt_cost_usd", "saving_usd", "compared_qty")}
+    total |= {"legs": len(out), "filled": {v: round(sum(x["filled"].get(v, 0.0) for x in out), 6) for v in ("deribit", "okx")},
+              "saving_pct": round(100 * total["saving_usd"] / total["alt_cost_usd"], 1) if total["alt_cost_usd"] > 0 else None}
+    return {"legs": out, "total": total}
+
+
 async def add_fills(oid: int, fills: list[dict[str, Any]]) -> None:
     """Record fills and roll them into the order's filled size, cost and fees. A fill carrying the
     market at the time (S, iv, vega) also gets its horizon-0 markout row, which its markouts need."""
@@ -260,9 +298,11 @@ async def add_fills(oid: int, fills: list[dict[str, Any]]) -> None:
     for f in fills:
         cur = await db.execute(
             "INSERT OR IGNORE INTO exec_fills (order_id, ts, intent_id, trade_id, price_eth, price_usd, qty,"
-            " fee_usd, cost_usd, fair_usd, mode, mark_usd, mid_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " fee_usd, cost_usd, fair_usd, mode, mark_usd, mid_usd, alt_venue, alt_cost_usd, adj_usd)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (oid, f["ts"], f["intent_id"], f["trade_id"], f["price_eth"], f["price_usd"], f["qty"],
-             f["fee_usd"], f["cost_usd"], f["fair_usd"], f["mode"], f.get("mark_usd"), f.get("mid_usd")))
+             f["fee_usd"], f["cost_usd"], f["fair_usd"], f["mode"], f.get("mark_usd"), f.get("mid_usd"),
+             f.get("alt_venue"), f.get("alt_cost_usd"), f.get("adj_usd")))
         if cur.rowcount:  # a fill seen twice is counted once
             await db.execute("UPDATE exec_orders SET filled = filled + ?, cost_usd = cost_usd + ?,"
                              " fees_usd = fees_usd + ? WHERE id = ?",

@@ -256,7 +256,10 @@ async def _decide(o: ThresholdOrder, priced: tuple | str, now: float, market: fl
 
 
 async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool,
-                market: float | None = None, plan: Plan | str | None = None, adj_usd: float = 0.0) -> dict[str, Any]:
+                market: float | None = None, plan: Plan | str | None = None, adj_usd: float = 0.0,
+                routed: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``routed``: a routed order's comparison when it takes (_route), kept on each fill: alt_venue, alt_cost_usd
+    (the other exchange's cost at the touch per contract, its hedge correction in), adj_usd (this order's)."""
     plan = plan if plan is not None else await _decide(o, priced, now, market, adj_usd)
     if isinstance(plan, str):
         await _tick(o, now, "no_book", record, detail=plan)
@@ -339,7 +342,8 @@ async def _work(o: ThresholdOrder, priced: tuple | str, now: float, record: bool
                           mark_usd=mark * S if mark is not None else None,
                           mid_usd=mid * S if mid is not None else None,
                           cost_usd=(usd - fair["fair"] if o.side == "buy" else fair["fair"] - usd) + fee_per,
-                          S=S, iv=fair["iv"], vega=fair["vega"]))   # the market at the fill: its markouts start here
+                          S=S, iv=fair["iv"], vega=fair["vega"])   # the market at the fill: its markouts start here
+                     | (routed or {}))
     await store.add_fills(o.id, fills)
     await _tick(o, now, "take", record, qty=st.filled_qty, detail=d.detail if qty == d.qty else f"{d.detail}; cut to {qty:g} by the {cut}", **ctx)
     if o.mode != "paper":  # the account must show what we just recorded, or nothing more is sent in this mode
@@ -449,10 +453,10 @@ async def _route(group: list[ThresholdOrder], priced: dict[int, tuple | str], no
                  seen: dict[int, list[float]], mids: dict[str, float], rested: dict) -> list[dict[str, Any]]:
     """One routed leg's orders (Routing): each decides on its own book; of those that would take, the cheapest
     goes first, and the next only if it took nothing. One result per order."""
-    plans = {}
+    plans, adjs = {}, {}
     for o in group:
         p = priced[o.id]
-        adj = hedge_adj_usd(o, p[0], mids) if not isinstance(p, str) else 0.0
+        adj = adjs[o.id] = hedge_adj_usd(o, p[0], mids) if not isinstance(p, str) else 0.0
         plan = await _decide(o, p, now, market_vp(seen.get(o.id, [])), adj)
         if o.venue == "okx" and not isinstance(plan, str) and not {"deribit", "okx"} <= set(mids):
             missing = " and ".join(VENUE_NAMES[v] for v in ("deribit", "okx") if v not in mids)
@@ -470,7 +474,7 @@ async def _route(group: list[ThresholdOrder], priced: dict[int, tuple | str], no
             if others:
                 d = dataclasses.replace(d, detail=f"{d.detail}; routed here, ${d.best_cost:.2f} against "
                                                   f"{name(others[0])}'s ${plans[others[0].id][0].best_cost:.2f}")
-            r = await _work(o, priced[o.id], now, record, plan=(d, *plans[o.id][1:]))
+            r = await _work(o, priced[o.id], now, record, plan=(d, *plans[o.id][1:]), routed=_compared(o, group, plans, adjs))
             results[o.id] = r
             if r["action"] == "take" and r["qty"] > 0:
                 rested[(o.venue, o.instrument)] = now
@@ -484,6 +488,18 @@ async def _route(group: list[ThresholdOrder], priced: dict[int, tuple | str], no
         if o.id not in results:
             results[o.id] = await _work(o, priced[o.id], now, record, plan=plans[o.id])
     return [results[o.id] for o in group]
+
+
+def _compared(o: ThresholdOrder, group: list[ThresholdOrder], plans: dict[int, Plan | str],
+              adjs: dict[int, float]) -> dict[str, Any]:
+    """What a routed order's fills are measured against (store.routing_summary): the other exchange's cost at the
+    touch this pass, per contract with its hedge correction, whether it would have taken or waited; none when it
+    had no price. ``adj_usd`` is this order's own correction, which its fills' cost does not carry."""
+    other = next((x for x in group if x is not o), None)
+    plan = plans.get(other.id) if other else None
+    alt = None if plan is None or isinstance(plan, str) else plan[0].best_cost
+    return {"adj_usd": round(adjs.get(o.id, 0.0), 4)} | (
+        {"alt_venue": other.venue, "alt_cost_usd": round(alt, 4)} if alt is not None else {})
 
 
 async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, record: bool,
