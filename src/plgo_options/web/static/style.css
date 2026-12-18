@@ -1995,3 +1995,21 @@ tr.tm-row-fwd-leg td.fwd-leg-band, tr.pf-row-fwd-leg td.fwd-leg-band { box-shado
 #legs-body tr.leg-off td:first-child { opacity:1; }
 #legs-body .perp-tpsl { display:flex; gap:2px; }
 #legs-body .perp-tpsl input { width:50%; min-width:0; padding:.35rem .2rem; font-size:.72rem; }
+
+/* ── MTM History (rebuilt) ─────────────────────────────────── */
+.mtmh-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: .6rem; }
+.mtmh-card { border: 1px solid var(--border); border-radius: 8px; padding: .55rem .7rem; cursor: pointer; background: var(--bg); }
+.mtmh-card.active { outline: 2px solid var(--accent); }
+.mtmh-card-name { display: flex; align-items: center; gap: .4rem; font-weight: 600; font-size: .85rem; }
+.mtmh-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.mtmh-card-value { font-size: 1.15rem; font-weight: 700; margin: .2rem 0 .1rem; font-variant-numeric: tabular-nums; }
+.mtmh-card-row { display: flex; justify-content: space-between; font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.mtmh-card-row b { color: var(--text); font-weight: 600; }
+.mtmh-two { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: .5rem; }
+@media (max-width: 900px) { .mtmh-two { grid-template-columns: 1fr; } }
+.mtmh-sub { font-size: .85rem; margin: .25rem 0; font-weight: 600; }
+.mtmh-table td, .mtmh-table th { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mtmh-table tbody tr.mtmh-click { cursor: pointer; }
+.mtmh-table tbody tr.mtmh-click:hover { background: rgba(128,128,128,.12); }
+.mtmh-table tbody tr.mtmh-sel { background: rgba(88,166,255,.14); }
+.mtmh-issues { max-height: 220px; overflow: auto; margin: .35rem 0 0; padding-left: 1rem; }

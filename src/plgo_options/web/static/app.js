@@ -1925,8 +1925,10 @@ document.querySelectorAll(".nav-item").forEach(item => {
     if (pg === "mtmhistory") {
       mtmhLoadPage();
       setTimeout(() => {
-        const c = document.getElementById("mtmh-chart");
-        if (c && c.data) Plotly.Plots.resize(c);
+        ["mtmh-chart", "mtmh-dpnl-chart", "mtmh-spot-chart"].forEach(id => {
+          const c = document.getElementById(id);
+          if (c && c.data) Plotly.Plots.resize(c);
+        });
       }, 60);
     }
     if (pg === "collateral") { collatLoad(); }
@@ -17803,74 +17805,345 @@ function _renderMtmChart(elId, history) {
   Plotly.newPlot(elId, traces, layout, { responsive: true, displayModeBar: false });
 }
 
-function _renderMtmTable(history) {
-  const $tbody = document.getElementById("mtmh-tbody");
-  if (!$tbody) return;
-  if (!history.length) {
-    $tbody.innerHTML = '<tr><td colspan="10" class="mtmh-empty">No snapshots yet.</td></tr>';
-    return;
+// ─── MTM History page: rebuilt from trades + stored prices ─────
+// /api/portfolio/mtm-rebuild values every day from the blotter and the stored
+// daily closes, per counterparty (see web/mtm_rebuild.py). The lazily recorded
+// live snapshots are overlaid for comparison, not used as the series.
+let mtmhData = null;   // last /mtm-rebuild payload
+let mtmhSel = "";      // selected counterparty, "" = whole book
+
+// Fixed colour per counterparty (never by rank, so a filter never repaints
+// the survivors). Validated categorical steps for each theme's surface.
+const MTMH_ORDER = ["flowdesk", "keyrock", "g20", "wave", "gsr", "falconx", "galaxy"];
+const MTMH_DARK = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef"];
+const MTMH_LIGHT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"];
+const MTMH_OTHER = "#8b949e";
+
+function mtmhTheme() {
+  const cs = getComputedStyle(document.body);
+  const v = (n, d) => (cs.getPropertyValue(n) || "").trim() || d;
+  const light = (document.documentElement.dataset.theme || document.body.dataset.theme) === "light";
+  return { light, text: v("--text", "#c9d1d9"), muted: v("--muted", "#8b949e"), border: v("--border", "#30363d") };
+}
+function mtmhColor(name) {
+  const i = MTMH_ORDER.indexOf(String(name || "").replace(/\s+/g, "").toLowerCase());
+  if (i < 0) return MTMH_OTHER;
+  return (mtmhTheme().light ? MTMH_LIGHT : MTMH_DARK)[i];
+}
+function mtmhUsd(v, compact = false) {
+  if (v == null || !isFinite(v)) return "--";
+  const a = Math.abs(v), s = v < 0 ? "−" : "";
+  if (compact && a >= 1e6) return `${s}$${(a / 1e6).toFixed(2)}M`;
+  if (compact && a >= 1e4) return `${s}$${(a / 1e3).toFixed(0)}k`;
+  return `${s}$${Math.round(a).toLocaleString()}`;
+}
+function mtmhSigned(v, compact = false) {
+  if (v == null || !isFinite(v)) return '<span style="color:var(--muted)">--</span>';
+  const cls = v > 0.5 ? "mtmh-pos" : v < -0.5 ? "mtmh-neg" : "";
+  return `<span class="${cls}">${v > 0.5 ? "+" : ""}${mtmhUsd(v, compact)}</span>`;
+}
+const MTMH_ZERO = { mtm: 0, pnl: 0, d_mtm: 0, d_pnl: 0, legs: 0, forwards: 0, premium_cum: 0, realised_cum: 0,
+                    attr: { spot: 0, time: 0, vol: 0, new: 0, settled: 0 } };
+function mtmhRow(day, cp) { return cp ? (day.by_cpty[cp] || MTMH_ZERO) : day.total; }
+function mtmhView() { return document.getElementById("mtmh-view").value || "mtm"; }
+function mtmhSameName(a, b) { return String(a || "").replace(/\s+/g, "").toLowerCase() === String(b || "").replace(/\s+/g, "").toLowerCase(); }
+
+// Recorded live marks for the scope, by date.
+function mtmhRecorded(cp) {
+  const d = mtmhData, out = {};
+  if (!cp) { (d.recorded || []).forEach(r => { out[r.date] = r.mtm; }); return out; }
+  for (const [name, rows] of Object.entries(d.recorded_by_cpty || {})) {
+    if (mtmhSameName(name, cp)) rows.forEach(r => { out[r.date] = (out[r.date] || 0) + r.mtm; });
   }
-  const rows = [];
-  for (let i = history.length - 1; i >= 0; i--) {
-    const h = history[i];
-    const prev = i > 0 ? history[i - 1] : null;
-    const dMtm = prev ? h.mtm_usd - prev.mtm_usd : null;
-    const dSpot = prev ? h.spot - prev.spot : null;
-    const dMtmCls = dMtm == null ? "" : dMtm >= 0 ? "mtmh-pos" : "mtmh-neg";
-    const dSpotCls = dSpot == null ? "" : dSpot >= 0 ? "mtmh-pos" : "mtmh-neg";
-    rows.push(`<tr>
-      <td>${h.date}</td>
-      <td>$${Number(h.spot).toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
-      <td>${_mtmFmt(h.mtm_usd)}</td>
-      <td class="${dMtmCls}">${dMtm == null ? "--" : _mtmFmt(dMtm, { signed: true })}</td>
-      <td class="${dSpotCls}">${dSpot == null ? "--" : (dSpot > 0 ? "+" : "") + "$" + dSpot.toFixed(2)}</td>
-      <td>${h.position_count}</td>
-      <td>${(h.delta ?? 0).toFixed(2)}</td>
-      <td>${(h.gamma ?? 0).toFixed(4)}</td>
-      <td>${(h.theta ?? 0).toFixed(2)}</td>
-      <td>${(h.vega ?? 0).toFixed(2)}</td>
-    </tr>`);
-  }
-  $tbody.innerHTML = rows.join("");
+  return out;
+}
+
+// A recorded snapshot this far from the rebuilt book is a bad snapshot (the
+// live writer has stored whole-blotter totals, e.g. FIL -$172M on 2026-12-07
+// against a ~-$20M book): kept in the table, flagged, left off the chart.
+function mtmhSuspect(rebuilt, live) {
+  return live != null && Math.abs(rebuilt - live) > Math.max(5e6, 0.5 * Math.abs(rebuilt));
+}
+
+// Change in `key` over the last `n` days of the series.
+function mtmhChange(days, cp, key, n) {
+  if (days.length < 2) return null;
+  const last = days[days.length - 1];
+  const target = new Date(last.date); target.setUTCDate(target.getUTCDate() - n);
+  const iso = target.toISOString().slice(0, 10);
+  let base = null;
+  for (let i = days.length - 1; i >= 0; i--) { if (days[i].date <= iso) { base = days[i]; break; } }
+  if (!base) return null;
+  return mtmhRow(last, cp)[key] - mtmhRow(base, cp)[key];
 }
 
 async function mtmhLoadPage() {
-  const range = document.getElementById("mtmh-range").value || "30";
+  const range = document.getElementById("mtmh-range").value || "90";
+  const collar = document.getElementById("mtmh-collar").checked;
+  document.getElementById("mtmh-detail").style.display = "none";
+  const $status = document.getElementById("mtmh-status");
+  $status.textContent = "Rebuilding from trades…";
   try {
-    const data = _mtmBook(await get(`/api/portfolio/mtm-history?asset=${currentAsset}&days=${range}`));
-    const history = data.history || [];
-    const $summary = document.getElementById("mtmh-summary");
-    const $empty = document.getElementById("mtmh-empty");
-    const $chart = document.getElementById("mtmh-chart");
-
-    if (!history.length) {
-      $summary.textContent = "";
-      $chart.style.display = "none";
-      $empty.style.display = "";
-      _renderMtmTable([]);
-      return;
-    }
-
-    $chart.style.display = "";
-    $empty.style.display = "none";
-
-    const cur = data.current;
-    const d1 = data.delta_1d;
-    const d7 = data.delta_7d;
-    const fmtChg = (d) => d
-      ? `<span class="${d.mtm_change >= 0 ? "mtmh-pos" : "mtmh-neg"}">${d.mtm_change >= 0 ? "+" : ""}$${Math.round(d.mtm_change).toLocaleString()}</span> <span style="opacity:.6">(from ${d.from_date})</span>`
-      : '<span style="opacity:.5">--</span>';
-    $summary.innerHTML = `
-      <strong>${currentAsset}</strong> &nbsp;|&nbsp;
-      Latest <strong>${_mtmFmt(cur.mtm_usd)}</strong> @ spot $${Number(cur.spot).toFixed(2)} on ${cur.date}
-      &nbsp;|&nbsp; Δ1d: ${fmtChg(d1)}
-      &nbsp;|&nbsp; Δ7d: ${fmtChg(d7)}
-    `;
-    _renderMtmChart("mtmh-chart", history);
-    _renderMtmTable(history);
+    mtmhData = await get(`/api/portfolio/mtm-rebuild?asset=${currentAsset}&days=${range}&include_collar_loans=${collar}`);
   } catch (e) {
-    console.error("MTM history load failed:", e);
+    $status.innerHTML = `<span class="mtmh-neg">Rebuild failed: ${escAttr(String(e.message || e))}</span>`;
+    return;
   }
+  const d = mtmhData;
+  const sel = document.getElementById("mtmh-cpty");
+  if (mtmhSel && !d.counterparties.includes(mtmhSel)) mtmhSel = "";
+  sel.innerHTML = `<option value="">All (book)</option>` +
+    d.counterparties.map(c => `<option value="${escAttr(c)}">${escAttr(c)}</option>`).join("");
+  sel.value = mtmhSel;
+  const cov = (d.coverage || {})[d.asset] || {};
+  const px = cov.prices || {};
+  const last = d.days[d.days.length - 1];
+  $status.innerHTML = d.days.length
+    ? `${d.asset} · ${d.days.length} days to ${last.date} close · prices ${px.from || "?"} → ${px.to || "?"} (${px.rows || 0} stored)` +
+      ` · ${d.stats.legs.toLocaleString()} legs, ${d.stats.forwards} forwards` +
+      (d.issue_count ? ` · <a href="#" id="mtmh-issues-link">${d.issue_count} data issue${d.issue_count === 1 ? "" : "s"}</a>` : "")
+    : "No days in range.";
+  const link = document.getElementById("mtmh-issues-link");
+  if (link) link.addEventListener("click", (e) => {
+    e.preventDefault();
+    const det = document.querySelector("#page-mtmhistory details");
+    if (det) { det.open = true; det.scrollIntoView({ behavior: "smooth" }); }
+  });
+  mtmhRenderAll();
+  mtmhRenderMethod();
+}
+
+function mtmhRenderAll() {
+  if (!mtmhData) return;
+  const empty = document.getElementById("mtmh-empty");
+  const has = mtmhData.days.length > 0;
+  empty.style.display = has ? "none" : "";
+  empty.textContent = has ? "" : "No rebuilt days in this range.";
+  document.getElementById("mtmh-chart").style.display = has ? "" : "none";
+  mtmhRenderCards();
+  if (!has) { document.getElementById("mtmh-tbody").innerHTML = ""; return; }
+  mtmhRenderMain();
+  mtmhRenderDailyPnl();
+  mtmhRenderSpot();
+  mtmhRenderTable();
+}
+
+function mtmhRenderCards() {
+  const d = mtmhData, days = d.days, $c = document.getElementById("mtmh-cards");
+  if (!days.length) { $c.innerHTML = ""; return; }
+  const last = days[days.length - 1];
+  const key = mtmhView();
+  const other = key === "mtm" ? "pnl" : "mtm";
+  const card = (cp, label) => {
+    const r = mtmhRow(last, cp);
+    const sw = cp ? `<span class="mtmh-swatch" style="background:${mtmhColor(cp)}"></span>`
+                  : `<span class="mtmh-swatch" style="background:${mtmhTheme().text}"></span>`;
+    return `<div class="mtmh-card${mtmhSel === cp ? " active" : ""}" data-cp="${escAttr(cp)}" title="Click to focus the charts and table on ${escAttr(label)}">
+      <div class="mtmh-card-name">${sw}${escAttr(label)}</div>
+      <div class="mtmh-card-value">${mtmhUsd(r[key], true)}</div>
+      <div class="mtmh-card-row"><span>Δ1d</span>${mtmhSigned(mtmhChange(days, cp, key, 1), true)}</div>
+      <div class="mtmh-card-row"><span>Δ7d</span>${mtmhSigned(mtmhChange(days, cp, key, 7), true)}</div>
+      <div class="mtmh-card-row"><span>Δ30d</span>${mtmhSigned(mtmhChange(days, cp, key, 30), true)}</div>
+      <div class="mtmh-card-row"><span>${other === "pnl" ? "Lifetime P&amp;L" : "MTM"}</span><b>${mtmhUsd(r[other], true)}</b></div>
+      <div class="mtmh-card-row"><span>Open</span><b>${r.legs} legs${r.forwards ? ` · ${r.forwards} fwd` : ""}</b></div>
+    </div>`;
+  };
+  $c.innerHTML = card("", `${d.asset} book`) + d.counterparties.map(c => card(c, c)).join("");
+  $c.querySelectorAll(".mtmh-card").forEach(el => el.addEventListener("click", () => {
+    mtmhSel = mtmhSel === el.dataset.cp ? "" : el.dataset.cp;
+    document.getElementById("mtmh-cpty").value = mtmhSel;
+    mtmhRenderAll();
+  }));
+}
+
+function mtmhLayout(th, extra = {}) {
+  return {
+    margin: { t: 8, r: 16, b: 36, l: 78 },
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    font: { color: th.text, size: 11 },
+    xaxis: { showgrid: false, linecolor: th.border, tickfont: { color: th.muted } },
+    yaxis: { gridcolor: "rgba(128,128,128,.18)", zerolinecolor: th.muted, tickfont: { color: th.muted },
+             tickprefix: "$", tickformat: "~s" },
+    hovermode: "x unified",
+    hoverlabel: { font: { size: 11 } },
+    ...extra,
+  };
+}
+
+function mtmhRenderMain() {
+  const d = mtmhData, th = mtmhTheme(), key = mtmhView();
+  const x = d.days.map(r => r.date);
+  const label = key === "mtm" ? "MTM" : "Lifetime P&L";
+  document.getElementById("mtmh-chart-title").textContent =
+    `${label} by counterparty — ${mtmhSel || d.asset + " book"} (USD, daily close)`;
+  const traces = [];
+  const cps = mtmhSel ? [mtmhSel] : d.counterparties;
+  cps.forEach(cp => traces.push({
+    x, y: d.days.map(r => mtmhRow(r, cp)[key]), name: cp, type: "scatter", mode: "lines",
+    line: { color: mtmhColor(cp), width: 2 }, hovertemplate: `${cp} %{y:$,.0f}<extra></extra>`,
+  }));
+  if (!mtmhSel && cps.length > 1) {
+    traces.push({ x, y: d.days.map(r => r.total[key]), name: "Book total", type: "scatter", mode: "lines",
+      line: { color: th.text, width: 2.5 }, hovertemplate: `Book %{y:$,.0f}<extra></extra>` });
+  }
+  if (key === "mtm" && document.getElementById("mtmh-recorded").checked) {
+    const rec = mtmhRecorded(mtmhSel);
+    const reb = {};
+    d.days.forEach(r => { reb[r.date] = mtmhRow(r, mtmhSel).mtm; });
+    const rx = x.filter(dt => rec[dt] != null && !mtmhSuspect(reb[dt], rec[dt]));
+    if (rx.length) traces.push({
+      x: rx, y: rx.map(dt => rec[dt]), name: `Live recorded${mtmhSel ? "" : " (book)"}`, type: "scatter",
+      mode: "markers", marker: { size: 8, color: "rgba(0,0,0,0)", line: { color: mtmhSel ? mtmhColor(mtmhSel) : th.text, width: 2 } },
+      hovertemplate: `Recorded live %{y:$,.0f}<extra></extra>`,
+    });
+  }
+  Plotly.newPlot("mtmh-chart", traces, mtmhLayout(th, {
+    showlegend: traces.length > 1,
+    legend: { orientation: "h", y: -0.12, font: { color: th.text } },
+    margin: { t: 8, r: 16, b: 60, l: 78 },
+  }), { responsive: true, displayModeBar: false });
+}
+
+function mtmhRenderDailyPnl() {
+  const d = mtmhData, th = mtmhTheme();
+  document.getElementById("mtmh-scope-label").textContent = `— ${mtmhSel || "book"}`;
+  const rows = d.days.map(r => mtmhRow(r, mtmhSel));
+  const fmt = v => mtmhUsd(v).replace("−", "-");
+  const custom = rows.map(r => [fmt(r.attr.spot), fmt(r.attr.time), fmt(r.attr.vol), fmt(r.attr.new), fmt(r.attr.settled)]);
+  Plotly.newPlot("mtmh-dpnl-chart", [{
+    x: d.days.map(r => r.date), y: rows.map(r => r.d_pnl), type: "bar", name: "Daily P&L",
+    marker: { color: th.muted }, customdata: custom,
+    hovertemplate: "Daily P&L %{y:$,.0f}<br>spot %{customdata[0]} · time %{customdata[1]} · vol %{customdata[2]}" +
+                   "<br>new trades %{customdata[3]} · settled %{customdata[4]}<extra></extra>",
+  }], mtmhLayout(th, { showlegend: false, bargap: 0.25 }), { responsive: true, displayModeBar: false });
+}
+
+function mtmhRenderSpot() {
+  const d = mtmhData, th = mtmhTheme();
+  const isFil = d.asset === "FIL";
+  Plotly.newPlot("mtmh-spot-chart", [{
+    x: d.days.map(r => r.date), y: d.days.map(r => r.spot), type: "scatter", mode: "lines", name: "Spot",
+    line: { color: th.text, width: 1.5 },
+    hovertemplate: `Spot %{y:$,.${isFil ? 4 : 2}f}<extra></extra>`,
+  }], mtmhLayout(th, { showlegend: false,
+    yaxis: { gridcolor: "rgba(128,128,128,.18)", tickfont: { color: th.muted }, tickprefix: "$",
+             tickformat: isFil ? ",.3f" : ",.0f" } }),
+  { responsive: true, displayModeBar: false });
+}
+
+function mtmhRenderTable() {
+  const d = mtmhData, rec = mtmhRecorded(mtmhSel);
+  const isFil = d.asset === "FIL";
+  const out = [];
+  for (let i = d.days.length - 1; i >= 0; i--) {
+    const day = d.days[i], r = mtmhRow(day, mtmhSel), a = r.attr;
+    const live = rec[day.date];
+    const diff = live != null ? r.mtm - live : null;
+    out.push(`<tr class="mtmh-click" data-date="${day.date}">
+      <td>${day.date}</td>
+      <td title="${day.spot_carried ? "no close stored for this day: last close carried" : ""}">$${Number(day.spot).toLocaleString(undefined, { maximumFractionDigits: isFil ? 4 : 2 })}${day.spot_carried ? "*" : ""}</td>
+      <td title="${escAttr(day.atm_vol_source)}">${day.atm_vol_pct.toFixed(1)}%</td>
+      <td>${r.legs}${r.forwards ? ` + ${r.forwards}F` : ""}</td>
+      <td>${mtmhUsd(r.mtm)}</td>
+      <td>${mtmhSigned(r.d_mtm)}</td>
+      <td><b>${mtmhSigned(r.d_pnl)}</b></td>
+      <td>${mtmhSigned(a.spot)}</td><td>${mtmhSigned(a.time)}</td><td>${mtmhSigned(a.vol)}</td>
+      <td>${mtmhSigned(a.new)}</td><td>${mtmhSigned(a.settled)}</td>
+      <td>${mtmhUsd(r.pnl)}</td>
+      <td>${live != null ? mtmhUsd(live) : '<span style="color:var(--muted)">—</span>'}</td>
+      <td>${diff == null ? "" : mtmhSuspect(r.mtm, live)
+        ? '<span title="Recorded snapshot far from the rebuilt book: a bad snapshot, left off the chart">⚠ suspect</span>'
+        : mtmhSigned(diff)}</td>
+    </tr>`);
+  }
+  const $tb = document.getElementById("mtmh-tbody");
+  $tb.innerHTML = out.join("");
+  $tb.querySelectorAll("tr.mtmh-click").forEach(tr => tr.addEventListener("click", () => {
+    $tb.querySelectorAll("tr.mtmh-sel").forEach(x => x.classList.remove("mtmh-sel"));
+    tr.classList.add("mtmh-sel");
+    mtmhOpenDetail(tr.dataset.date);
+  }));
+}
+
+async function mtmhOpenDetail(day) {
+  const $sec = document.getElementById("mtmh-detail");
+  const $tb = document.getElementById("mtmh-detail-tbody");
+  const isFil = mtmhData.asset === "FIL";
+  $sec.style.display = "";
+  document.getElementById("mtmh-detail-title").textContent = `Legs on ${day} — ${mtmhSel || mtmhData.asset + " book"}`;
+  $tb.innerHTML = `<tr><td colspan="14" style="color:var(--muted)">Loading…</td></tr>`;
+  $sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  let r;
+  try {
+    r = await get(`/api/portfolio/mtm-rebuild/day?asset=${mtmhData.asset}&day=${day}&counterparty=${encodeURIComponent(mtmhSel)}`);
+  } catch (e) {
+    $tb.innerHTML = `<tr><td colspan="14" class="mtmh-neg">${escAttr(String(e.message || e))}</td></tr>`;
+    return;
+  }
+  const collar = document.getElementById("mtmh-collar").checked;
+  const keep = new Set(mtmhData.counterparties);
+  const legs = r.legs.filter(l => mtmhSel || collar || keep.has(l.counterparty));
+  const fwds = r.forwards.filter(f => mtmhSel || collar || keep.has(f.counterparty));
+  const sum = (a) => a.reduce((s, x) => s + x.mtm, 0);
+  document.getElementById("mtmh-detail-summary").innerHTML =
+    `Spot $${Number(r.spot).toLocaleString(undefined, { maximumFractionDigits: isFil ? 4 : 2 })}${r.spot_carried ? " (carried)" : ""}` +
+    ` · ATM vol ${r.atm_vol_pct}% (${escAttr(r.atm_vol_source)})` +
+    ` · options ${mtmhUsd(sum(legs))} over ${legs.length} legs · forwards ${mtmhUsd(sum(fwds))}`;
+  const k = (v) => Number(v).toLocaleString(undefined, { maximumFractionDigits: isFil ? 4 : 2 });
+  $tb.innerHTML = legs.map(l => `<tr>
+      <td>${l.id}</td><td><span class="mtmh-swatch" style="display:inline-block;background:${mtmhColor(l.counterparty)}"></span> ${escAttr(l.counterparty)}</td>
+      <td>${l.side}</td><td>${l.type}</td><td>${k(l.strike)}</td><td>${Number(l.qty).toLocaleString()}</td>
+      <td>${l.trade_date}</td><td title="${l.closes ? "closed early on " + l.closes : ""}">${l.expiry}${l.closes ? " ↩" : ""}</td>
+      <td>${l.days_left}</td><td>${l.vol_pct.toFixed(1)}%</td><td>${escAttr(l.vol_source)}</td>
+      <td>${k(l.price)}</td><td>${mtmhSigned(l.mtm)}</td>
+      <td>${l.premium == null ? '<span class="mtmh-neg" title="premium rejected as a booking error">rejected</span>' : mtmhSigned(l.premium)}</td>
+    </tr>`).join("") + fwds.map(f => `<tr>
+      <td>F${f.id}</td><td><span class="mtmh-swatch" style="display:inline-block;background:${mtmhColor(f.counterparty)}"></span> ${escAttr(f.counterparty)}</td>
+      <td>${f.side === "Buy" ? "Buy" : "Sell"}</td><td>Forward</td><td>${k(f.forward_price)}</td><td>${Number(f.qty).toLocaleString()}</td>
+      <td>${f.trade_date}</td><td>${f.ends}</td><td></td><td></td><td>linear</td><td></td><td>${mtmhSigned(f.mtm)}</td><td></td>
+    </tr>`).join("") || `<tr><td colspan="14" style="color:var(--muted)">Nothing open on this day.</td></tr>`;
+}
+
+function mtmhRenderMethod() {
+  const d = mtmhData, m = d.methodology || {}, s = d.stats || {};
+  const cov = Object.entries(d.coverage || {}).map(([a, c]) =>
+    `<li>${a}: prices ${c.prices ? `${c.prices.from} → ${c.prices.to} (${c.prices.rows} days, updated ${c.prices.updated_at} UTC)` : "none"}` +
+    (c.vols ? ` · DVOL ${c.vols.from} → ${c.vols.to} (${c.vols.rows})` : "") + `</li>`).join("");
+  document.getElementById("mtmh-issue-count").textContent = d.issue_count ? `(${d.issue_count} data issues)` : "(no data issues)";
+  const issues = (d.issues || []).map(i =>
+    `<li><b>#${i.id}</b>${i.trade_id ? ` ${escAttr(i.trade_id)}` : ""}: ${escAttr(i.issue)}</li>`).join("");
+  const late = (d.late_bookings || []).map(b =>
+    `<li>${escAttr(b.counterparty)}: ${b.legs} leg${b.legs === 1 ? "" : "s"} traded ${b.trade_date}, entered ${b.entered} (${b.days_late} days late)</li>`).join("");
+  document.getElementById("mtmh-method").innerHTML = `
+    <ul style="margin:0;padding-left:1rem">
+      <li><b>Valuation:</b> ${escAttr(m.valuation || "")}</li>
+      <li><b>Vol:</b> ${escAttr(m.vol || "")} — ${s.mark_vol_legs || 0} legs use a counterparty mark vol</li>
+      <li><b>Lifecycle:</b> ${escAttr(m.lifecycle || "")} — ${s.closed_early || 0} legs closed early</li>
+      <li><b>P&amp;L:</b> ${escAttr(m.pnl || "")}. Daily P&amp;L = spot + time + vol + new trades + settlements.</li>
+      <li><b>Live recorded</b> = the MTM the app wrote the first time Portfolio P&amp;L was opened that day (skew surface, live marks); the Diff column is rebuilt minus recorded.</li>
+      ${d.collar_loan_counterparties && d.collar_loan_counterparties.length ? `<li>Collar loans hidden: ${d.collar_loan_counterparties.map(escAttr).join(", ")} (tick “Collar loans” to include).</li>` : ""}
+    </ul>
+    <div style="margin-top:.5rem"><b>Stored prices</b><ul style="margin:.2rem 0 0;padding-left:1rem">${cov}</ul></div>
+    <div style="margin-top:.5rem"><b>Late bookings</b> <span style="color:var(--muted)">(entered after their trade date: the rebuild applies them from the trade date, the live marks recorded in between never saw them)</span>${late ? `<ul class="mtmh-issues">${late}</ul>` : " — none in range."}</div>
+    <div style="margin-top:.5rem"><b>Data issues</b>${issues ? `<ul class="mtmh-issues">${issues}</ul>` : " — none."}</div>`;
+}
+
+async function mtmhUpdatePrices() {
+  const btn = document.getElementById("btn-mtmh-prices");
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "Updating…";
+  try {
+    const r = await post("/api/portfolio/mtm-rebuild/refresh-prices");
+    const errs = Object.entries(r.refreshed || {}).flatMap(([a, x]) => (x.errors || []).map(e => `${a}: ${e}`));
+    if (errs.length) alert("Some sources failed:\n" + errs.join("\n"));
+  } catch (e) {
+    alert("Price update failed: " + (e.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+  mtmhLoadPage();
 }
 
 async function mtmhOpenModal() {
@@ -17937,6 +18210,20 @@ function mtmhCloseModal() {
 
     const range = document.getElementById("mtmh-range");
     if (range) range.addEventListener("change", mtmhLoadPage);
+    const collar = document.getElementById("mtmh-collar");
+    if (collar) collar.addEventListener("change", mtmhLoadPage);
+    const view = document.getElementById("mtmh-view");
+    if (view) view.addEventListener("change", mtmhRenderAll);
+    const rec = document.getElementById("mtmh-recorded");
+    if (rec) rec.addEventListener("change", mtmhRenderAll);
+    const cpSel = document.getElementById("mtmh-cpty");
+    if (cpSel) cpSel.addEventListener("change", () => { mtmhSel = cpSel.value; mtmhRenderAll(); });
+    const prices = document.getElementById("btn-mtmh-prices");
+    if (prices) prices.addEventListener("click", mtmhUpdatePrices);
+    const closeDetail = document.getElementById("btn-mtmh-detail-close");
+    if (closeDetail) closeDetail.addEventListener("click", () => {
+      document.getElementById("mtmh-detail").style.display = "none";
+    });
   };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", setup);

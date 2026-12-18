@@ -1111,6 +1111,24 @@ async def portfolio_pnl(asset: str = "ETH", include_expired: bool = False,
                 round(float(fwd_book["totals"]["theta"] or 0.0), 4),
             ),
         )
+        # Same lazy daily write, per counterparty: the live marks (skew surface,
+        # counterparty mark vols) the rebuilt history is compared against.
+        await db.execute(CPTY_SNAPSHOT_SCHEMA)
+        by_cp: dict[str, list[float]] = {}
+        for ep in enriched:
+            b = by_cp.setdefault(str(ep.get("counterparty") or "").strip() or "Unassigned", [0.0, 0.0, 0])
+            b[0] += float(ep.get("current_mtm") or 0.0)
+            b[2] += 1
+        for cpb in fwd_book.get("by_counterparty") or []:
+            b = by_cp.setdefault(str(cpb.get("counterparty") or "").strip() or "Unassigned", [0.0, 0.0, 0])
+            b[1] += float(cpb.get("mtm") or 0.0)
+        for cp_name, (o_mtm, f_mtm, n_legs) in by_cp.items():
+            await db.execute(
+                """INSERT OR IGNORE INTO portfolio_mtm_cpty_history
+                     (snapshot_date, asset, counterparty, spot, options_mtm_usd, forward_mtm_usd, legs)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (today.isoformat(), asset.upper(), cp_name, float(eth_spot or 0),
+                 round(o_mtm, 2), round(f_mtm, 2), n_legs))
         await db.commit()
     except Exception as e:
         import logging
@@ -1171,6 +1189,225 @@ async def portfolio_pnl(asset: str = "ETH", include_expired: bool = False,
             "book_theta": round(total_theta + float(fwd_book["totals"]["theta"] or 0.0), 2),
         },
     }
+
+
+CPTY_SNAPSHOT_SCHEMA = """CREATE TABLE IF NOT EXISTS portfolio_mtm_cpty_history (
+    snapshot_date TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    counterparty TEXT NOT NULL,
+    spot REAL NOT NULL DEFAULT 0,
+    options_mtm_usd REAL NOT NULL DEFAULT 0,
+    forward_mtm_usd REAL NOT NULL DEFAULT 0,
+    legs INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (snapshot_date, asset, counterparty)
+)"""
+
+
+# ---------------------------------------------------------------------------
+# MTM history rebuilt from trades + stored prices (web.mtm_rebuild)
+# ---------------------------------------------------------------------------
+
+_REBUILD_CACHE: dict[tuple, dict] = {}
+_LAST_PRICE_REFRESH: dict[str, float] = {}
+PRICE_AUTO_REFRESH_S = 3600.0
+
+
+async def _rebuild_inputs(db, asset: str) -> dict:
+    """Everything the rebuild reads, straight from the DB."""
+    from plgo_options.data import price_history
+    from plgo_options.web import mtm_rebuild as mr
+
+    a = asset.upper()
+    cur = await db.execute(
+        "SELECT id, trade_id, counterparty, trade_date, side, option_type, expiry, strike, qty, ref_spot, "
+        "premium_per, premium_usd, status, updated_at, created_at FROM trades WHERE asset = ?", (a,))
+    trades = [dict(r) for r in await cur.fetchall()]
+    # Last time each trade was marked expired / deleted (dates an early close).
+    closes: dict[int, dict[str, date]] = {}
+    cur = await db.execute(
+        "SELECT trade_id, new_value, MAX(timestamp) FROM trade_audit_log "
+        "WHERE field_changed = 'status' AND new_value IN ('expired', 'deleted') GROUP BY trade_id, new_value")
+    for r in await cur.fetchall():
+        try:
+            d = mr.parse_day(r[2])
+            if d:
+                closes.setdefault(int(r[0]), {})[r[1]] = d
+        except (TypeError, ValueError):
+            pass
+    try:
+        cur = await db.execute("SELECT * FROM forward_trades WHERE asset = ?", (a,))
+        fwd_rows = [dict(r) for r in await cur.fetchall()]
+    except Exception:  # noqa: BLE001 - no forwards table yet
+        fwd_rows = []
+    priced = await price_history.load_prices(db, a)              # {date: (close, source)}
+    prices = {d: v[0] for d, v in priced.items()}
+    eth_prices = prices if a == "ETH" else {d: v[0] for d, v in (await price_history.load_prices(db, "ETH")).items()}
+    eth_iv = await price_history.load_vols(db, "ETH")
+    fp = (len(trades), max((t.get("updated_at") or "" for t in trades), default=""),
+          len(fwd_rows), max((str(f.get("updated_at") or "") for f in fwd_rows), default=""),
+          len(prices), max(prices, default=""), len(eth_iv), max(eth_iv, default=""))
+    return {"trades": trades, "closes": closes, "fwd_rows": fwd_rows, "prices": prices,
+            "price_sources": {d: v[1] for d, v in priced.items()},
+            "eth_prices": eth_prices, "eth_iv": eth_iv, "fingerprint": fp}
+
+
+async def _maybe_refresh_prices(db, force: bool = False) -> dict | None:
+    """Pull new daily closes at most hourly, and only when the store is behind."""
+    import time as _t
+    from datetime import timedelta
+    from plgo_options.data import price_history
+
+    await price_history.ensure_tables(db)
+    cov = await price_history.coverage(db)
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    behind = any((cov.get(a, {}).get("prices") or {}).get("to", "") < yesterday for a in ("ETH", "FIL"))
+    last = _LAST_PRICE_REFRESH.get("all", 0.0)
+    if not force and (not behind or _t.monotonic() - last < PRICE_AUTO_REFRESH_S):
+        return None
+    _LAST_PRICE_REFRESH["all"] = _t.monotonic()
+    return await price_history.refresh(db)
+
+
+async def _run_rebuild(asset: str) -> tuple[dict, dict]:
+    from plgo_options.web import mtm_rebuild as mr
+
+    db = await get_db()
+    try:
+        await _maybe_refresh_prices(db)
+    except Exception as e:  # noqa: BLE001 - stale prices still rebuild
+        logging.getLogger(__name__).warning("price refresh failed: %s", e)
+    inp = await _rebuild_inputs(db, asset)
+    key = (asset.upper(), inp["fingerprint"], date.today().isoformat())
+    if key in _REBUILD_CACHE:
+        return _REBUILD_CACHE[key], inp
+    seen: dict[str, str] = {}
+    legs, issues = mr.legs_from_rows(inp["trades"], inp["closes"], seen)
+    fwds = mr.fwds_from_rows(inp["fwd_rows"], seen)
+    if not inp["prices"]:
+        raise HTTPException(status_code=503, detail="No stored daily prices yet - press Rebuild prices.")
+    starts = [l.start for l in legs] + [f.start for f in fwds]
+    first = min(starts) if starts else date.today()
+    first_px = mr.parse_day(min(inp["prices"]))
+    start = max(first, first_px) if first_px else first
+    last_px = mr.parse_day(max(inp["prices"]))
+    end = max(last_px or date.today(), start)
+    res = mr.rebuild(asset, legs, fwds, inp["prices"], inp["eth_prices"], inp["eth_iv"], start, end)
+    res["issues"] = issues
+    res["legs_total"] = len(legs)
+    res["legs_before_prices"] = sum(1 for l in legs if l.start < start)
+    res["closed_early"] = sum(1 for l in legs if l.closed_early)
+    res["closed_by_deletion"] = sum(1 for l in legs if "closed by deletion" in l.flags)
+    res["forwards_total"] = len(fwds)
+    res["late_bookings"] = mr.late_bookings(inp["trades"], seen)
+    _REBUILD_CACHE.clear()
+    _REBUILD_CACHE[key] = res
+    return res, inp
+
+
+@router.get("/mtm-rebuild")
+async def mtm_rebuild(asset: str = "ETH", days: int = 90, include_collar_loans: bool = False):
+    """Per-counterparty MTM and P&L, rebuilt day by day from the trades and the
+    stored daily prices (see web.mtm_rebuild for the methodology)."""
+    from datetime import timedelta
+    from plgo_options.data import price_history
+    from plgo_options.web import mtm_rebuild as mr
+
+    a = asset.upper()
+    days = max(1, min(int(days or 90), 3650))
+    res, _inp = await _run_rebuild(a)
+    cutoff = (date.today() - timedelta(days=days)).isoformat()
+    managed = mr.managed(res["counterparties"], include_collar_loans)
+    out_days = []
+    for d in res["days"]:
+        if d["date"] < cutoff:
+            continue
+        by = {c: r for c, r in d["by_cpty"].items() if c in managed}
+        out_days.append({**{k: v for k, v in d.items() if k != "by_cpty"},
+                         "by_cpty": by, "total": mr.totals(d, managed)})
+
+    db = await get_db()
+    recorded: list[dict] = []
+    try:
+        cur = await db.execute(
+            "SELECT snapshot_date, spot, mtm_usd, COALESCE(forward_mtm_usd, 0) AS f "
+            "FROM portfolio_mtm_history WHERE asset = ? AND snapshot_date >= ? ORDER BY snapshot_date",
+            (a, cutoff))
+        recorded = [{"date": r[0], "spot": r[1], "mtm": round((r[2] or 0) + (r[3] or 0), 2)}
+                    for r in await cur.fetchall()]
+    except Exception:  # noqa: BLE001
+        pass
+    recorded_cpty: dict[str, list[dict]] = {}
+    try:
+        await db.execute(CPTY_SNAPSHOT_SCHEMA)
+        cur = await db.execute(
+            "SELECT snapshot_date, counterparty, options_mtm_usd + forward_mtm_usd FROM portfolio_mtm_cpty_history "
+            "WHERE asset = ? AND snapshot_date >= ? ORDER BY snapshot_date", (a, cutoff))
+        for r in await cur.fetchall():
+            recorded_cpty.setdefault(r[1], []).append({"date": r[0], "mtm": round(r[2] or 0, 2)})
+    except Exception:  # noqa: BLE001
+        pass
+
+    cps = [c for c in res["counterparties"] if c in managed]
+    return {
+        "asset": a,
+        "counterparties": cps,
+        "collar_loan_counterparties": [c for c in res["counterparties"] if c not in managed],
+        "days": out_days,
+        "recorded": recorded,
+        "recorded_by_cpty": recorded_cpty,
+        "coverage": await price_history.coverage(db),
+        "stats": {"legs": res["legs_total"], "forwards": res["forwards_total"],
+                  "closed_early": res["closed_early"], "mark_vol_legs": res["mark_vol_legs"],
+                  "closed_by_deletion": res.get("closed_by_deletion", 0),
+                  "legs_before_prices": res["legs_before_prices"]},
+        "issues": res["issues"][:200],
+        "late_bookings": [b for b in res.get("late_bookings", [])
+                          if b["entered"] >= cutoff and b["counterparty"] in managed][:100],
+        "issue_count": len(res["issues"]),
+        "methodology": {
+            "valuation": "UTC daily close; options fix 08:00 UTC on expiry; r = 0",
+            "vol": ("counterparty flat mark vol where calibrated, else "
+                    + ("Deribit DVOL (30d ATM implied), flat across strikes" if a == "ETH"
+                       else "ETH DVOL x 30d FIL/ETH realised-vol ratio, flat across strikes")),
+            "lifecycle": ("legs live from trade date to expiry, or to the day they were marked expired "
+                          "early (audit log); a leg deleted within 2 days of entry never existed, one deleted "
+                          "later was a position closed on its deletion date; a leg closed and re-entered with the "
+                          "same terms and trade date is replaced by the re-entry; converted legs are replaced by "
+                          "their forward"),
+            "pnl": "lifetime P&L = premiums (signed premium_usd) + settled payoffs + open MTM",
+        },
+    }
+
+
+@router.get("/mtm-rebuild/day")
+async def mtm_rebuild_day(asset: str, day: str, counterparty: str = ""):
+    """Leg-by-leg valuation behind one day of the rebuilt history."""
+    from datetime import timedelta
+    from plgo_options.web import mtm_rebuild as mr
+
+    d = mr.parse_day(day)
+    if d is None:
+        raise HTTPException(status_code=400, detail="day must be YYYY-MM-DD")
+    db = await get_db()
+    inp = await _rebuild_inputs(db, asset)
+    seen: dict[str, str] = {}
+    legs, _ = mr.legs_from_rows(inp["trades"], inp["closes"], seen)
+    fwds = mr.fwds_from_rows(inp["fwd_rows"], seen)
+    want = counterparty.replace(" ", "").lower()
+    return mr.day_detail(asset, legs, fwds, inp["prices"], inp["eth_prices"], inp["eth_iv"], d,
+                         (lambda c: not want or c.replace(" ", "").lower() == want))
+
+
+@router.post("/mtm-rebuild/refresh-prices")
+async def mtm_rebuild_refresh_prices():
+    """Pull the daily closes (Kraken / OKX) and ETH DVOL into the store now."""
+    from plgo_options.data import price_history
+
+    db = await get_db()
+    result = await _maybe_refresh_prices(db, force=True)
+    _REBUILD_CACHE.clear()
+    return {"refreshed": result, "coverage": await price_history.coverage(db)}
 
 
 @router.get("/mtm-history")
