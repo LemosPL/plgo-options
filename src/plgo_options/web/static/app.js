@@ -17823,7 +17823,8 @@ function mtmhTheme() {
   const cs = getComputedStyle(document.body);
   const v = (n, d) => (cs.getPropertyValue(n) || "").trim() || d;
   const light = (document.documentElement.dataset.theme || document.body.dataset.theme) === "light";
-  return { light, text: v("--text", "#c9d1d9"), muted: v("--muted", "#8b949e"), border: v("--border", "#30363d") };
+  return { light, text: v("--text", "#c9d1d9"), muted: v("--muted", "#8b949e"), border: v("--border", "#30363d"),
+           surface: v("--surface", light ? "#ffffff" : "#161b22") };
 }
 function mtmhColor(name) {
   const i = MTMH_ORDER.indexOf(String(name || "").replace(/\s+/g, "").toLowerCase());
@@ -17965,7 +17966,9 @@ function mtmhLayout(th, extra = {}) {
     yaxis: { gridcolor: "rgba(128,128,128,.18)", zerolinecolor: th.muted, tickfont: { color: th.muted },
              tickprefix: "$", tickformat: "~s" },
     hovermode: "x unified",
-    hoverlabel: { font: { size: 11 } },
+    // Explicit colours: left to Plotly, the unified tooltip is a white box
+    // with the (light) chart text colour on it - unreadable in dark mode.
+    hoverlabel: { bgcolor: th.surface, bordercolor: th.border, font: { size: 11, color: th.text } },
     ...extra,
   };
 }
