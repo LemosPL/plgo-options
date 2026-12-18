@@ -20,7 +20,8 @@ function plotAllToggleAttach(gd) {
   if (!gd || !gd.data) return;
   let btn = gd.querySelector(":scope > .plot-all-toggle");
   const idx = plotAllToggleIdx(gd);
-  if (idx.length < 2) { if (btn) btn.remove(); return; }
+  if (idx.length < 2) { if (btn) btn.remove(); gd.classList.remove("has-plot-all-toggle"); return; }
+  gd.classList.add("has-plot-all-toggle");
   if (!btn) {
     if (getComputedStyle(gd).position === "static") gd.style.position = "relative";
     btn = document.createElement("button");
