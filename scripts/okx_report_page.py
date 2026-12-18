@@ -58,6 +58,20 @@ def routed(db: Path) -> dict:
                 "routed_saving_pct": round(100 * saving / alt, 1) if alt and alt > 0 else None}
     except sqlite3.OperationalError:   # a database from before routed fills kept the other exchange's price
         pass
+    # Deribit fills OKX was not offered, against OKX's best price at each (store.shadow_summary)
+    out |= {"shadow_compared_eth": 0.0, "shadow_deribit_cost_usd": 0.0, "shadow_okx_saving_usd": 0.0,
+            "shadow_okx_saving_pct": None}
+    try:
+        q, own, saving = con.execute(
+            "SELECT sum(f.qty), sum(f.qty * (f.cost_usd + coalesce(f.adj_usd, 0))),"
+            " sum(f.qty * (f.cost_usd + coalesce(f.adj_usd, 0) - f.alt_cost_usd)) FROM exec_fills f"
+            " JOIN exec_orders o ON o.id = f.order_id"
+            " WHERE o.route_group IS NULL AND f.alt_cost_usd IS NOT NULL").fetchone()
+        out |= {"shadow_compared_eth": round(q or 0.0, 2), "shadow_deribit_cost_usd": round(own or 0.0, 2),
+                "shadow_okx_saving_usd": round(saving or 0.0, 2),
+                "shadow_okx_saving_pct": round(100 * saving / own, 1) if own and own > 0 else None}
+    except sqlite3.OperationalError:
+        pass
     con.close()
     return out
 

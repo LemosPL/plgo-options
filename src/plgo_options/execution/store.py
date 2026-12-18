@@ -261,10 +261,31 @@ async def routing_summary(mode: str | None = None) -> dict[str, Any]:
     each fill's cost per contract (its hedge correction included) against the other exchange's at the touch
     when it was taken. Fills with no price on the other exchange are counted, not compared. The other
     exchange's touch prices only its best level, so a fill larger than that is compared kindly to it."""
+    return await _against_alt("o.route_group IS NOT NULL", "o.route_group", mode)
+
+
+async def shadow_summary(mode: str | None = None) -> dict[str, Any]:
+    """What OKX would have saved on Deribit orders it was not offered (bot._shadow): per order and in all,
+    each fill's cost against OKX's at the touch when it was taken, OKX's hedge correction in. OKX was not
+    asked: its price is a reading, not an order, and taking it might have moved it. Only fills with an OKX
+    price are listed (a strike OKX does not list, or its book out, has none). ``saving_usd`` is the Deribit
+    fills' against OKX, as in routing_summary; ``okx_saving_usd``, its opposite, what taking on OKX would
+    have saved (negative: OKX would have cost more)."""
+    out = await _against_alt("o.route_group IS NULL AND f.alt_cost_usd IS NOT NULL", "o.id", mode)
+    for x in (*out["legs"], out["total"]):
+        x["okx_saving_usd"] = round(-x["saving_usd"], 2)
+    t = out["total"]
+    t["okx_saving_pct"] = round(100 * t["okx_saving_usd"] / t["cost_usd"], 1) if t["cost_usd"] > 0 else None
+    return out
+
+
+async def _against_alt(where: str, key: str, mode: str | None) -> dict[str, Any]:
+    """Fills (``where``) against the other exchange's cost at each, by ``key``: routing_summary, shadow_summary.
+    A positive saving: the fill cost less than the other exchange would have."""
     db = await get_db()
-    sql = ("SELECT o.route_group, o.instrument, o.side, o.mode, o.venue, f.qty, f.cost_usd, f.adj_usd, f.alt_venue,"
+    sql = (f"SELECT {key}, o.instrument, o.side, o.mode, o.venue, f.qty, f.cost_usd, f.adj_usd, f.alt_venue,"
            " f.alt_cost_usd, f.ts FROM exec_fills f JOIN exec_orders o ON o.id = f.order_id"
-           " WHERE o.route_group IS NOT NULL" + (" AND o.mode = ?" if mode else "") + " ORDER BY f.ts")
+           f" WHERE {where}" + (" AND o.mode = ?" if mode else "") + " ORDER BY f.ts")
     cur = await db.execute(sql, (mode,) if mode else ())
     legs: dict[int, dict[str, Any]] = {}
     for g, inst, side, md, venue, qty, cost, adj, alt_venue, alt_cost, ts in await cur.fetchall():

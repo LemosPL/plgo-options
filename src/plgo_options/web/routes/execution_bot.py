@@ -15,6 +15,7 @@ People-facing:
     POST /api/execution-bot/rfq/{id}/{action}    accept (whole amount at our limit, fill-or-kill) | cancel
     POST /api/execution-bot/orders/batch         create several (the reviewed preview)
     GET  /api/execution-bot/routing              routed legs' fills against the other exchange's price
+    GET  /api/execution-bot/shadow               Deribit fills not routed against OKX's price at each
     GET  /api/execution-bot/orders/{id}          the order, its ticks and fills
     GET  /api/execution-bot/markouts             how the market moved 5 s to 1 h after the fills (vol points)
     GET  /api/execution-bot/costs                each leg's fill cost vs the spline, the mark and the mid
@@ -422,6 +423,12 @@ async def costs(limit: int = 50):
 async def routing(mode: Literal["paper", "testnet", "live"] | None = None):
     """What routing saved on routed legs' fills, against the other exchange's best price at each fill."""
     return await store.routing_summary(mode)
+
+
+@router.get("/shadow")
+async def shadow(mode: Literal["paper", "testnet", "live"] | None = None):
+    """What OKX would have saved on Deribit orders it was not offered, against its best price at each fill."""
+    return await store.shadow_summary(mode)
 
 
 @router.get("/markouts")

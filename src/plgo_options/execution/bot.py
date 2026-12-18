@@ -107,6 +107,9 @@ BooksFn = Callable[[list[str], list[str]], Awaitable[dict[str, list[dict]]]]
 OkxBooksFn = Callable[[list[str]], Awaitable[dict[str, dict]]]
 VENUE_NAMES = {"deribit": "Deribit", "okx": "OKX"}
 OKX_PERP_FN: perp.PerpFn = okx_market.perp_book   # OKX's ETH-USD-SWAP book, for its perp hedges
+# Deribit orders not routed get OKX's price at each fill (_shadow), read with okx_market.books when no okx_books_fn
+# is given; off, they get it only when one is (tests without OKX books turn it off: tests/conftest.py)
+OKX_SHADOW = True
 
 
 def connector_for(o: ThresholdOrder) -> Any:
@@ -413,7 +416,7 @@ def _hms(ts: float) -> str:
 
 async def _pass(now: float, books_fn: BooksFn, halted: Callable[[], Awaitable[bool]],
                 record: bool, perp_fn: perp.PerpFn = perp.production_book,
-                okx_books_fn: OkxBooksFn = okx_market.books) -> dict[str, Any]:
+                okx_books_fn: OkxBooksFn | None = None) -> dict[str, Any]:
     """One pass over the working orders; the caller holds the lease."""
     out: dict[str, Any] = {"ts": now, "orders": []}
     try:
@@ -520,8 +523,29 @@ def _compared(o: ThresholdOrder, group: list[ThresholdOrder], plans: dict[int, P
         {"alt_venue": other.venue, "alt_cost_usd": round(alt, 4)} if alt is not None else {})
 
 
+async def _shadow(twin: ThresholdOrder | None, priced: dict[int, tuple | str], now: float,
+                  mids: dict[str, float]) -> dict[str, Any] | None:
+    """OKX's cost for a Deribit order it was not offered, kept on the order's fills as a routed order's
+    other exchange is (store.shadow_summary): the same order's decision on OKX's book (``twin``, paper, so
+    OKX's regular fee), per contract at the touch with its hedge correction. None without an OKX book
+    or without both perps' mids (no hedge correction, no fair comparison). A measurement only: never
+    let it stop the order."""
+    if twin is None or not {"deribit", "okx"} <= set(mids):
+        return None
+    p = priced.get(twin.id)
+    if p is None or isinstance(p, str):
+        return None
+    try:
+        plan = await _decide(twin, p, now, adj_usd=hedge_adj_usd(twin, p[0], mids))
+    except Exception:
+        return None
+    if isinstance(plan, str) or plan[0].best_cost is None:
+        return None
+    return {"alt_venue": "okx", "alt_cost_usd": round(plan[0].best_cost, 4), "adj_usd": 0.0}
+
+
 async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, record: bool,
-                   out: dict[str, Any], okx_books_fn: OkxBooksFn = okx_market.books,
+                   out: dict[str, Any], okx_books_fn: OkxBooksFn | None = None,
                    perp_fn: perp.PerpFn = perp.production_book) -> None:
     rested = await store.last_fill_ts([o.instrument for o in live])
     active = []
@@ -548,17 +572,26 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
             out["orders"].append({"id": o.id, "action": "no_book", "detail": detail})
         return
     okx_books: dict[str, dict] = {}
-    if on_okx := sorted({o.instrument for o in active if o.venue == "okx"}):
+    # Deribit orders OKX was not offered: OKX's price is read beside them, each fill keeps it (_shadow)
+    twins = {o.id: dataclasses.replace(o, id=-o.id, venue="okx", mode="paper")
+             for o in active if o.venue == "deribit" and o.route_group is None
+             } if okx_books_fn is not None or OKX_SHADOW else {}
+    okx_books_fn = okx_books_fn or okx_market.books
+    if on_okx := sorted({o.instrument for o in active if o.venue == "okx"} | {o.instrument for o in twins.values()}):
         try:
             okx_books = await okx_books_fn(on_okx)
-        except Exception as ex:  # OKX's books are out: its orders wait (no book), Deribit's go on
-            out["okx_error"] = f"OKX: {type(ex).__name__}: {ex}"
+        except Exception as ex:  # OKX's books are out: its orders wait (no book), Deribit's go on unmeasured
+            if any(o.venue == "okx" for o in active):
+                out["okx_error"] = f"OKX: {type(ex).__name__}: {ex}"
     out["books_secs"] = round(time.time() - t0, 2)
     seen = await store.recent_costs([o.id for o in active], now - MARKET_LOOKBACK)  # threshold.market_vp
-    mids = await _perp_mids(perp_fn) if any(o.route_group is not None and o.venue == "okx" for o in active) else {}
+    twins = {i: t for i, t in twins.items() if t.instrument in okx_books}   # OKX lists it and its book came back
+    mids = (await _perp_mids(perp_fn) if twins or any(o.route_group is not None and o.venue == "okx" for o in active)
+            else {})
     for e, orders in by_exp.items():
         try:
-            priced = await asyncio.to_thread(_price, e, books.get(e, []), orders, now, okx_books)
+            priced = await asyncio.to_thread(_price, e, books.get(e, []),
+                                             orders + [twins[o.id] for o in orders if o.id in twins], now, okx_books)
         except Exception as ex:  # the expiry cannot be priced: say so on each order, go on
             priced = {o.id: f"{e}: {type(ex).__name__}: {ex}" for o in orders}
         groups: dict[int, list[ThresholdOrder]] = defaultdict(list)
@@ -585,7 +618,8 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
             try:
                 p = priced[o.id]   # a routed OKX order working alone still hedges on OKX's perp
                 adj = hedge_adj_usd(o, p[0], mids) if o.route_group is not None and not isinstance(p, str) else 0.0
-                r = await _work(o, p, now, record, market_vp(seen.get(o.id, [])), adj_usd=adj)
+                shadow = await _shadow(twins.get(o.id), priced, now, mids)
+                r = await _work(o, p, now, record, market_vp(seen.get(o.id, [])), adj_usd=adj, routed=shadow)
             except Exception as ex:  # one bad order must not stop the others
                 await store.add_tick(o.id, now, "error", detail=f"{type(ex).__name__}: {ex}")
                 r = {"id": o.id, "action": "error", "detail": str(ex)}
@@ -597,7 +631,7 @@ async def _options(now: float, live: list[ThresholdOrder], books_fn: BooksFn, re
 async def run_tick(now: float | None = None, books_fn: BooksFn = _books,
                    halted: Callable[[], Awaitable[bool]] = kill_switch_on,
                    perp_fn: perp.PerpFn = perp.production_book,
-                   okx_books_fn: OkxBooksFn = okx_market.books) -> dict[str, Any]:
+                   okx_books_fn: OkxBooksFn | None = None) -> dict[str, Any]:
     """A single pass under the lease, everything recorded."""
     now = now or time.time()
     if not await _busy(now):  # idle: write nothing (on Cloud Run the DB sits on GCS FUSE)
@@ -619,7 +653,7 @@ async def run_minute(books_fn: BooksFn | None = None, halted: Callable[[], Await
                      feed_fn: Callable[[], QuoteFeed] = QuoteFeed,
                      names_fn: Callable[[list[str]], Awaitable[list[str]]] = _names,
                      perp_fn: perp.PerpFn = perp.production_book,
-                     okx_books_fn: OkxBooksFn = okx_market.books) -> dict[str, Any]:
+                     okx_books_fn: OkxBooksFn | None = None) -> dict[str, Any]:
     """What one scheduler call does: a pass every ``period`` seconds for ``span``
     seconds under one lease, stopping early when no order is left working. Unless
     ``books_fn`` is given, the passes read a quote feed held for the call over every

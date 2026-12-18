@@ -245,3 +245,60 @@ async def _fill_row(fid: int) -> dict:
     cur = await db.execute("SELECT cost_usd, alt_venue, alt_cost_usd, adj_usd FROM exec_fills WHERE id = ?", (fid,))
     cost, venue, alt, adj = await cur.fetchone()
     return {"cost_usd": cost, "alt_venue": venue, "alt_cost_usd": alt, "adj_usd": adj}
+
+
+def test_a_deribit_order_not_routed_keeps_okxs_price_at_each_fill(tmp_path, monkeypatch):
+    run = _db(tmp_path, "shadow.db")
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(-2.0)}                # Deribit $1.58 a contract, OKX $0.58: OKX $1 cheaper
+
+    async def okx_books(names):
+        return {NAME: _okx_book(1.0)}               # OKX lists NAME only, not OTHER
+
+    async def body():
+        perp_fn = _perps(monkeypatch, 2300.0, 2300.0)   # no perp gap: no hedge correction
+        oid = await store.create_order(NAME, "buy", 40, NOW + 12 * H, 0.5, 0.7, 0.9, 100, now=NOW)
+        other = await store.create_order(OTHER, "buy", 40, NOW + 12 * H, 0.5, 0.7, 0.9, 100, now=NOW)
+        out = await bot.run_tick(NOW + 60, books, _off, perp_fn=perp_fn, okx_books_fn=okx_books)
+        assert {r["id"]: r["action"] for r in out["orders"]}[oid] == "take"
+        (f,) = (await store.order_detail(oid))["fills"]
+        fill = await _fill_row(f["id"])
+        assert fill["alt_venue"] == "okx" and fill["alt_cost_usd"] == pytest.approx(0.58, abs=0.02)
+        assert fill["cost_usd"] == pytest.approx(1.58, abs=0.02) and fill["adj_usd"] == 0.0
+        for g in (await store.order_detail(other))["fills"]:   # OKX does not list it: nothing to compare
+            assert (await _fill_row(g["id"]))["alt_cost_usd"] is None
+        assert (await store.routing_summary())["total"]["legs"] == 0           # not routed: kept apart
+        s = await store.shadow_summary()
+        (leg,) = s["legs"]
+        assert leg["group"] == oid and leg["compared_qty"] == f["qty"]
+        assert leg["okx_saving_usd"] == pytest.approx(f["qty"] * 1.0, abs=0.3) and leg["saving_usd"] < 0
+        t = s["total"]
+        assert t["okx_saving_usd"] == leg["okx_saving_usd"]
+        assert t["okx_saving_pct"] == pytest.approx(100 * t["okx_saving_usd"] / t["cost_usd"], abs=0.1)
+        assert (await routes.shadow(None))["total"]["legs"] == 1
+    run(body)
+
+
+def test_no_okx_price_without_both_perps_the_order_still_works(tmp_path, monkeypatch):
+    run = _db(tmp_path, "shadow_noperp.db")
+
+    async def books(expiries, instruments):
+        return {EXPIRY: _books(-2.0)}
+
+    async def okx_books(names):
+        return {NAME: _okx_book(1.0)}
+
+    async def gone():
+        raise RuntimeError("OKX perp book out")
+
+    async def body():
+        perp_fn = _perps(monkeypatch, 2300.0, 2300.0)
+        monkeypatch.setattr(bot, "OKX_PERP_FN", gone)
+        oid = await store.create_order(NAME, "buy", 40, NOW + 12 * H, 0.5, 0.7, 0.9, 100, now=NOW)
+        out = await bot.run_tick(NOW + 60, books, _off, perp_fn=perp_fn, okx_books_fn=okx_books)
+        assert {r["id"]: r["action"] for r in out["orders"]}[oid] == "take"
+        (f,) = (await store.order_detail(oid))["fills"]
+        assert (await _fill_row(f["id"]))["alt_cost_usd"] is None              # no hedge correction: not compared
+        assert (await store.shadow_summary())["total"]["legs"] == 0
+    run(body)
