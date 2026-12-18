@@ -2013,3 +2013,7 @@ tr.tm-row-fwd-leg td.fwd-leg-band, tr.pf-row-fwd-leg td.fwd-leg-band { box-shado
 .mtmh-table tbody tr.mtmh-click:hover { background: rgba(128,128,128,.12); }
 .mtmh-table tbody tr.mtmh-sel { background: rgba(88,166,255,.14); }
 .mtmh-issues { max-height: 220px; overflow: auto; margin: .35rem 0 0; padding-left: 1rem; }
+
+/* Chart "Hide all / Show all" button (added to every multi-curve Plotly chart) */
+.plot-all-toggle { position: absolute; top: 4px; left: 4px; z-index: 5; padding: 1px 8px; font-size: .7rem; line-height: 1.5; color: var(--muted); background: var(--surface, transparent); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; opacity: .75; }
+.plot-all-toggle:hover { opacity: 1; color: var(--text); border-color: var(--accent); }

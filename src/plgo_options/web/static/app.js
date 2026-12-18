@@ -1,5 +1,84 @@
 "use strict";
 
+// ─── Chart "Hide all / Show all" button ─────────────────────
+// Every Plotly chart with two or more legend curves gets a small button that
+// hides or shows all of them at once (traces the code itself set to
+// visible:false, or left out of the legend, are not touched). Done by
+// wrapping Plotly.newPlot / Plotly.react, so every chart gets it.
+function plotAllToggleIdx(gd) {
+  if (!gd || !gd.data || (gd.layout && gd.layout.showlegend === false)) return [];
+  const out = [];
+  gd.data.forEach((t, i) => {
+    if (t.showlegend === false || t.visible === false) return;
+    if (t.type === "pie" || t.type === "indicator") return;
+    out.push(i);
+  });
+  return out;
+}
+function plotAllToggleAttach(gd) {
+  if (typeof gd === "string") gd = document.getElementById(gd);
+  if (!gd || !gd.data) return;
+  let btn = gd.querySelector(":scope > .plot-all-toggle");
+  const idx = plotAllToggleIdx(gd);
+  if (idx.length < 2) { if (btn) btn.remove(); return; }
+  if (!btn) {
+    if (getComputedStyle(gd).position === "static") gd.style.position = "relative";
+    btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "plot-all-toggle";
+    btn.addEventListener("click", ev => {
+      ev.stopPropagation();
+      const ids = plotAllToggleIdx(gd);
+      const anyOn = ids.some(i => gd.data[i].visible !== "legendonly");
+      // Hold the axes where they are while everything is hidden (otherwise
+      // they autorange onto the leftover reference lines), then put the
+      // chart's own axis settings back when the curves come back.
+      const fl = gd._fullLayout || {}, lay = {};
+      const axes = Object.keys(fl).filter(k => /^[xy]axis\d*$/.test(k));
+      if (anyOn) {
+        gd._plotAllToggleAxes = {};
+        for (const k of axes) {
+          const u = (gd.layout && gd.layout[k]) || {};
+          gd._plotAllToggleAxes[k] = { range: u.range ? u.range.slice() : null, autorange: u.autorange };
+          if (fl[k] && fl[k].range) lay[k + ".range"] = fl[k].range.slice();
+        }
+      } else if (gd._plotAllToggleAxes) {
+        for (const [k, a] of Object.entries(gd._plotAllToggleAxes)) {
+          lay[k + ".range"] = a.range;
+          lay[k + ".autorange"] = a.range && a.autorange !== true ? a.autorange : true;
+        }
+        gd._plotAllToggleAxes = null;
+      }
+      Plotly.update(gd, { visible: anyOn ? "legendonly" : true }, lay, ids);
+    });
+    gd.appendChild(btn);
+  }
+  if (!gd._plotAllToggleHooked && typeof gd.on === "function") {
+    gd._plotAllToggleHooked = true;
+    gd.on("plotly_restyle", () => plotAllToggleLabel(gd));
+    gd.on("plotly_update", () => plotAllToggleLabel(gd));
+  }
+  plotAllToggleLabel(gd);
+}
+function plotAllToggleLabel(gd) {
+  const btn = gd && gd.querySelector(":scope > .plot-all-toggle");
+  if (!btn) return;
+  const anyOn = plotAllToggleIdx(gd).some(i => gd.data[i].visible !== "legendonly");
+  btn.textContent = anyOn ? "Hide all" : "Show all";
+  btn.title = anyOn ? "Hide every curve on this chart" : "Show every curve on this chart";
+}
+if (window.Plotly) {
+  for (const fn of ["newPlot", "react"]) {
+    const orig = Plotly[fn];
+    if (typeof orig !== "function") continue;
+    Plotly[fn] = function (gd, ...rest) {
+      const r = orig.call(this, gd, ...rest);
+      Promise.resolve(r).then(() => plotAllToggleAttach(gd)).catch(() => {});
+      return r;
+    };
+  }
+}
+
 // ─── State ──────────────────────────────────────────────────
 let currentAsset = "ETH";  // "ETH" or "FIL"
 let ethSpot = null;
