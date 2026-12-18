@@ -111,8 +111,10 @@ def test_collateral_nets_forward_mtm():
     from plgo_options.web.routes.collateral import _compute_liabilities, _net_mtm_by_cp
     data = {"positions": [{"counterparty": "Flowdesk", "current_mtm": -300_000.0}],
             "forwards": {"by_counterparty": [{"counterparty": "Flowdesk", "net_qty": -1e6, "mtm": 100_000.0}]}}
-    assert _net_mtm_by_cp(data)["flowdesk"] == pytest.approx(-200_000)
-    assert _compute_liabilities(data)[0]["flowdesk"] == pytest.approx(200_000)
+    # Opt-in netting still works; the Collateral screen leaves forwards out.
+    assert _net_mtm_by_cp(data, include_forwards=True)["flowdesk"] == pytest.approx(-200_000)
+    assert _compute_liabilities(data, include_forwards=True)[0]["flowdesk"] == pytest.approx(200_000)
+    assert _compute_liabilities(data)[0]["flowdesk"] == pytest.approx(300_000)
 
 
 def test_optimizer_gets_forward_legs(monkeypatch):

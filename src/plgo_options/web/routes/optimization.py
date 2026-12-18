@@ -114,7 +114,7 @@ async def _aggregate_collateral_inputs(asset: str, include_collar_loans: bool = 
             if book.upper() == asset.upper():
                 continue
             port = await _gather_portfolio(book)
-            for k, v in _net_mtm_by_cp(port).items():
+            for k, v in _net_mtm_by_cp(port, include_forwards=True).items():
                 other_mtm[k] = other_mtm.get(k, 0.0) + v
             if not port:
                 continue

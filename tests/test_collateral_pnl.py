@@ -49,22 +49,22 @@ def test_pnl_rows_are_usd_collateral(monkeypatch):
              col.MapCell(counterparty="Flowdesk", asset="PNL_TRADES", book="ETH", qty=-50_000)]
     asyncio.run(col.upsert_map_cells(col.MapCells(cells=cells)))
     # A price override never applies to a P&L row.
-    asyncio.run(col.upsert_price(col.PriceUpdate(asset="PNL_ETH_FWD", price=3.0)))
+    asyncio.run(col.upsert_price(col.PriceUpdate(asset="PNL_TRADES", price=3.0)))
     m = asyncio.run(col.collateral_map())
-    assert {"PNL_TRADES", "PNL_ETH_FWD", "PNL_FIL_FWD"} <= set(m["assets"])
-    assert m["prices"]["PNL_ETH_FWD"] == 1.0 and "PNL_ETH_FWD" in m["usd_assets"]
-    assert m["asset_labels"]["PNL_FIL_FWD"] == "PnL – FIL Forwards"
+    # The forwards P&L rows are hidden: the 400k typed there no longer counts.
+    assert "PNL_TRADES" in m["assets"] and not {"PNL_ETH_FWD", "PNL_FIL_FWD"} & set(m["assets"])
+    assert m["prices"]["PNL_TRADES"] == 1.0 and "PNL_TRADES" in m["usd_assets"]
     fd = m["counterparties"][0]
-    assert fd["usd"]["PNL_TRADES"] == -50_000 and fd["total_usd"] == pytest.approx(850_000)
-    assert fd["collateral_haircut_usd"] == pytest.approx(850_000)
-    assert fd["balance_usd"] == pytest.approx(-150_000)
+    assert fd["usd"]["PNL_TRADES"] == -50_000 and fd["total_usd"] == pytest.approx(450_000)
+    assert fd["collateral_haircut_usd"] == pytest.approx(450_000)
+    assert fd["balance_usd"] == pytest.approx(-550_000)
     # Negative only for P&L rows.
     with pytest.raises(HTTPException):
         asyncio.run(col.upsert_map_cell(col.MapCell(counterparty="Flowdesk", asset="ETH", qty=-1)))
     asyncio.run(db.close())
 
 
-def test_open_forwards_unrealised_pnl_counts_automatically_under_pnl_trades(monkeypatch):
+def test_open_forwards_are_not_counted_as_collateral(monkeypatch):
     db = _db(monkeypatch)
     FWD_MTM.clear()
     FWD_MTM.update({
@@ -76,12 +76,13 @@ def test_open_forwards_unrealised_pnl_counts_automatically_under_pnl_trades(monk
         col.MapCell(counterparty="Flowdesk", asset="USDC", book="ETH", qty=1_000_000)])))
     m = asyncio.run(col.collateral_map())
     by = {c["counterparty"].lower(): c for c in m["counterparties"]}
-    fd, kr = by["flowdesk"], by["keyrock"]
-    assert fd["auto_pnl"] == {"ETH": pytest.approx(1_256_250.0)}
-    assert fd["manual_books"]["ETH"]["PNL_TRADES"] == -100_000            # input keeps what was typed
-    assert fd["books"]["ETH"]["PNL_TRADES"] == pytest.approx(1_156_250.0)  # typed + open forwards' MTM
-    assert fd["total_usd"] == pytest.approx(2_156_250.0)
-    assert kr["auto_pnl"] == {"FIL": pytest.approx(102_075.0)} and kr["usd"]["PNL_TRADES"] == pytest.approx(102_075.0)
+    fd = by["flowdesk"]
+    assert "keyrock" not in by          # only had a forward: nothing to show
+    assert fd["auto_pnl"] == {}
+    assert fd["manual_books"]["ETH"]["PNL_TRADES"] == -100_000
+    assert fd["books"]["ETH"]["PNL_TRADES"] == -100_000                   # typed only, no forward MTM
+    assert fd["total_usd"] == pytest.approx(900_000.0)
+    assert "PNL_ETH_FWD" not in m["assets"] and "PNL_FIL_FWD" not in m["assets"]
     assert col.forward_pnl_rows({"ETH": {"x": {"counterparty": "X", "mtm": 0.0}}}) == []
     FWD_MTM.clear()
     asyncio.run(db.close())
@@ -90,7 +91,7 @@ def test_open_forwards_unrealised_pnl_counts_automatically_under_pnl_trades(monk
 def test_collateral_map_liabilities_leave_forwards_out():
     port = {"positions": [{"counterparty": "Flowdesk", "current_mtm": -3_000_000.0}],
             "forwards": {"by_counterparty": [{"counterparty": "Flowdesk", "net_qty": -2500, "mtm": 1_000_000.0}]}}
-    with_f, _, _ = col._compute_liabilities(port)
-    without, _, _ = col._compute_liabilities(port, include_forwards=False)
+    with_f, _, _ = col._compute_liabilities(port, include_forwards=True)
+    without, _, _ = col._compute_liabilities(port)
     assert with_f["flowdesk"] == pytest.approx(2_000_000.0) and without["flowdesk"] == pytest.approx(3_000_000.0)
     assert col._net_mtm_by_cp(port, include_forwards=False)["flowdesk"] == pytest.approx(-3_000_000.0)

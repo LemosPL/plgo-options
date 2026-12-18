@@ -60,12 +60,15 @@ PNL_LABELS = {"PNL_TRADES": "PnL – Trades", "PNL_ETH_FWD": "PnL – ETH Forwar
 # Everything worth exactly $1 a unit.
 USD_ASSETS = ("USD", "USDC", *PNL_ASSETS)
 
-# Open forwards' UNREALISED P&L (MTM at live spot) counts automatically in this
-# row, per counterparty, in the book of the forward's asset, on top of what is
-# typed in the cell. Realised / closed P&L is entered by hand (USD). Because it
-# sits on the collateral side here, the Collateral Map's liabilities leave the
-# forwards out (include_forwards=False), so each forward is counted once.
+# Open forwards are kept OUT of collateral entirely: their MTM is neither added
+# to this row nor netted into any liability on the Collateral screen (map,
+# summary, scenario ladder). The row holds only what is typed by hand.
+# forward_pnl_rows / merge_auto_pnl stay as helpers but the map no longer uses
+# them, so `auto_pnl` is always empty.
 AUTO_PNL_ASSET = "PNL_TRADES"
+# The typed "PnL - ETH/FIL Forwards" rows are hidden from the map and its
+# totals (DB rows untouched).
+HIDDEN_MAP_ASSETS = ("PNL_ETH_FWD", "PNL_FIL_FWD")
 
 
 def forward_pnl_rows(fwd_mtm_by_book: dict[str, dict[str, dict]]) -> list[dict]:
@@ -226,7 +229,7 @@ def _otc_forwards(data: dict | None) -> dict[str, dict]:
     return out
 
 
-def _compute_liabilities(data: dict | None, include_forwards: bool = True) -> tuple[dict[str, float], dict[str, str], dict[str, int]]:
+def _compute_liabilities(data: dict | None, include_forwards: bool = False) -> tuple[dict[str, float], dict[str, str], dict[str, int]]:
     """For a single-asset portfolio response, return:
        liabilities[cp_lower], display_names[cp_lower], position_count[cp_lower].
 
@@ -253,8 +256,8 @@ def _compute_liabilities(data: dict | None, include_forwards: bool = True) -> tu
         display.setdefault(k, perp["venue"])
         liabilities[k] = max(0.0, liabilities.get(k, 0.0) - perp["mtm"])
         counts[k] = counts.get(k, 0) + 1
-    # Forwards net the same way: a forward we are losing on adds to what we owe.
-    # (The Collateral Map counts them on the collateral side instead: off.)
+    # Forwards are left out of collateral liabilities by default (opt in with
+    # include_forwards=True): they net the same way when included.
     for k, f in (_otc_forwards(data) if include_forwards else {}).items():
         display.setdefault(k, f["counterparty"])
         liabilities[k] = max(0.0, liabilities.get(k, 0.0) - f["mtm"])
@@ -262,7 +265,7 @@ def _compute_liabilities(data: dict | None, include_forwards: bool = True) -> tu
     return liabilities, display, counts
 
 
-def _net_mtm_by_cp(data: dict | None, include_forwards: bool = True) -> dict[str, float]:
+def _net_mtm_by_cp(data: dict | None, include_forwards: bool = False) -> dict[str, float]:
     """Signed MtM per counterparty (lower-cased) for a single-asset portfolio
     response: every option position plus any OTC perp held with it. The
     netted liability is max(0, −Σ) of this — one netting set per
@@ -581,9 +584,6 @@ async def collateral_scenario(asset: str = "ETH"):
     ladder: list[float] = list(data.get("spot_ladder") or [])
     positions: list[dict] = data.get("positions") or []
     otc_perps = _otc_perps(data)
-    fwd_block = data.get("forwards") or {}
-    fwd_trades = fwd_block.get("trades") or []
-    fwd_carry = float(fwd_block.get("carry") or 0.0)
 
     if not ladder:
         raise HTTPException(status_code=502, detail="No spot ladder from portfolio engine")
@@ -635,15 +635,7 @@ async def collateral_scenario(asset: str = "ETH"):
         for k, perp in otc_perps.items():
             perp_mtm = perp["net_qty"] * (float(s) - perp["avg_entry"])
             liab_by_cp[k] = max(0.0, liab_by_cp.get(k, 0.0) - perp_mtm)
-        # Forwards net per counterparty the same way, marked at this spot.
-        fwd_by_cp: dict[str, float] = {}
-        for f in fwd_trades:
-            k = str(f.get("counterparty") or "").strip().lower()
-            T = max(float(f.get("days_to_maturity") or 0), 0) / 365.0
-            fwd_by_cp[k] = fwd_by_cp.get(k, 0.0) + float(f["signed_qty"]) * (
-                float(s) * (1 + fwd_carry * T) - float(f["forward_price"]))
-        for k, m in fwd_by_cp.items():
-            liab_by_cp[k] = max(0.0, liab_by_cp.get(k, 0.0) - m)
+        # Open forwards are kept out of the collateral liability.
         liability = sum(liab_by_cp.values())
 
         eth_px = s if a == "ETH" else other_spot
@@ -721,7 +713,7 @@ async def delete_margin(counterparty: str, portfolio_asset: str):
 # Stored in counterparty_collateral. Prices default to live market, overridable
 # per asset via collateral_price.
 
-MAP_ASSETS = ["USDC", "ETH", "FIL", "BTC", *PNL_ASSETS]
+MAP_ASSETS = ["USDC", "ETH", "FIL", "BTC", *(a for a in PNL_ASSETS if a not in HIDDEN_MAP_ASSETS)]
 MAP_ASSET_LABELS = {"USDC": "USD / USDC", "ETH": "ETH", "FIL": "FIL", "BTC": "BTC", **PNL_LABELS}
 
 # Each collateral holding is allocated to one of the two options books. The
@@ -803,7 +795,8 @@ async def _liability_by_cp(fwd_mtm: dict | None = None) -> tuple[dict[str, dict[
     # Both books at once: each is a full /pnl (market data + pricing).
     ports = await asyncio.gather(*[_gather_portfolio(b) for b in COLLATERAL_BOOKS])
     for book, port in zip(COLLATERAL_BOOKS, ports):
-        # Forwards: on the collateral side (PnL - Trades), not in the liability.
+        # Forwards: kept out of collateral (neither side). fwd_mtm stays
+        # filled for callers that want to show it.
         fwd_mtm[book] = _otc_forwards(port)
         for k, v in _net_mtm_by_cp(port, include_forwards=False).items():
             net_mtm[k] = net_mtm.get(k, 0.0) + v
@@ -839,6 +832,8 @@ async def collateral_map():
     # managed as loans, not as desk risk — but it does mean the collateral map
     # is now the managed book's map, not everything the firm has posted.
     rows = drop_collar_loans(rows)
+    # Forwards P&L rows are not collateral any more (kept in the DB, not shown).
+    rows = [r for r in rows if (r["asset"] or "").upper() not in HIDDEN_MAP_ASSETS]
 
     assets = list(MAP_ASSETS)
     for r in rows:
@@ -862,7 +857,7 @@ async def collateral_map():
     manual = {k: {b: dict(v["books"][b]) for b in COLLATERAL_BOOKS} for k, v in cps.items()}
     fwd_mtm: dict[str, dict] = {}
     liab, liab_disp, pos_counts, liab_netted = await _liability_by_cp(fwd_mtm)
-    auto_rows = drop_collar_loans(forward_pnl_rows(fwd_mtm))
+    auto_rows: list[dict] = []   # open forwards no longer count as collateral
     auto_by_cp: dict[str, dict[str, float]] = {}
     for a in auto_rows:
         k = a["counterparty"].lower()
