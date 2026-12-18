@@ -445,6 +445,35 @@ def test_the_bot_reads_the_smile_from_the_book_summary_and_its_options_books(mon
     assert other["bids"] is None and other["best_bid_price"] > 0     # the summary's top of book
 
 
+def test_an_own_book_rate_limited_once_is_read_again_and_keeps_its_sizes(monkeypatch):
+    import httpx
+    summ = [{"instrument_name": b["instrument_name"], "bid_price": b["best_bid_price"],
+             "ask_price": b["best_ask_price"], "mark_price": b["mark_price"], "mark_iv": b["mark_iv"],
+             "underlying_price": F, "estimated_delivery_price": S, "open_interest": 0.0, "volume": 0.0}
+            for b in _books()]
+    full = {b["instrument_name"]: b for b in _books(-3.0)}
+    calls = {"own": 0, "always": False}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("get_book_summary_by_currency"):
+            return httpx.Response(200, json={"result": summ})
+        calls["own"] += 1
+        if calls["own"] == 1 or calls["always"]:
+            return httpx.Response(429, json={"error": {"code": 10028}})
+        return httpx.Response(200, json={"result": full[req.url.params["instrument_name"]]})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(bot.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(bot, "OWN_BOOK_WAITS", (0.0, 0.0, 0.0))
+    own = next(b for b in asyncio.run(bot._books([EXPIRY], [NAME]))[EXPIRY] if b["instrument_name"] == NAME)
+    assert calls["own"] == 2
+    assert own["asks"] == full[NAME]["asks"]                         # sizes kept, not the summary's book
+
+    calls.update(own=0, always=True)                                 # rate limited every time: the summary's book
+    own = next(b for b in asyncio.run(bot._books([EXPIRY], [NAME]))[EXPIRY] if b["instrument_name"] == NAME)
+    assert own["bids"] is None and calls["own"] == 4                 # four reads, then it gives up
+
+
 def test_quote_feed_keeps_every_instruments_top_of_book_and_notices_a_drop():
     import json
 
@@ -540,6 +569,23 @@ def test_books_take_prices_and_sizes_from_a_live_feed_and_fall_back_without_it(m
     books = asyncio.run(bot._books([EXPIRY], [NAME], feed=_Feed(quotes, alive=False)))[EXPIRY]
     assert sorted(calls) == ["get_book_summary_by_currency", "get_order_book"]
     assert bot.otm_quotes(EXPIRY, books, dt.datetime.fromtimestamp(NOW, dt.timezone.utc))["size"] is None
+
+
+def test_the_review_reads_its_legs_sizes_from_a_feed_opened_for_the_call(monkeypatch):
+    from plgo_options.execution.from_optimizer import preview_books
+    calls = []
+    _mock_http(monkeypatch, calls)
+    quotes = {NAME: {"best_bid_price": 0.05, "best_bid_amount": 7.0, "best_ask_price": 0.06, "best_ask_amount": 9.0}}
+    feeds = []
+    books = asyncio.run(preview_books([EXPIRY], [NAME], feed_fn=lambda: feeds.append(_Feed(quotes)) or feeds[-1]))
+    assert feeds[0].started == [NAME] and feeds[0].closed                # opened for the legs, closed after
+    assert calls == ["get_book_summary_by_currency"]                     # no per-leg HTTP read
+    own = next(b for b in books[EXPIRY] if b["instrument_name"] == NAME)
+    assert own["asks"] == [[0.06, 9.0]]
+    calls.clear()                                                        # feed down: the leg read over HTTP
+    feeds.clear()
+    books = asyncio.run(preview_books([EXPIRY], [NAME], feed_fn=lambda: feeds.append(_Feed({}, alive=False)) or feeds[-1]))
+    assert sorted(calls) == ["get_book_summary_by_currency", "get_order_book"] and feeds[0].closed
 
 
 def test_a_minute_holds_one_feed_over_the_working_expiries_and_reports_it(tmp_path, monkeypatch):

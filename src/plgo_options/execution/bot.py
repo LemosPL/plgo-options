@@ -68,6 +68,7 @@ import asyncio
 import dataclasses
 import datetime as dt
 import functools
+import random
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -147,6 +148,10 @@ async def _names(expiries: list[str]) -> list[str]:
     return [s["instrument_name"] for s in summary if s["instrument_name"].split("-")[1] in expiries]
 
 
+OWN_BOOK_READS = 3  # own books read at once, the summary read beside them: under Deribit's ~5
+OWN_BOOK_WAITS = (0.5, 1.0, 2.0)  # before each retry of a 429, times 1-2 (jitter): Deribit refills ~1 read/s
+
+
 async def _books(expiries: list[str], instruments: list[str], feed: QuoteFeed | None = None) -> dict[str, list[dict]]:
     """Every option of the expiries from one book summary call (forward, index, marks,
     and top of book prices fresh to the second, but no sizes), each with its live top
@@ -155,11 +160,24 @@ async def _books(expiries: list[str], instruments: list[str], feed: QuoteFeed | 
     live = feed.quotes if feed is not None and feed.alive else {}
     need = [n for n in instruments if n not in live]
     async with httpx.AsyncClient(timeout=10) as c:
+        gate = asyncio.Semaphore(OWN_BOOK_READS)
+
         async def book(name: str) -> dict | None:
-            try:
-                return await _get(c, "get_order_book", instrument_name=name, depth=1)
-            except httpx.HTTPStatusError:
-                return None
+            # Deribit's public limit lets about 5 reads through at once and answers the rest with a 429
+            # (18 Dec 2026: 7 of 12 at once refused, a single read fine again after ~1 s). A refused own
+            # book fell back to the summary's book without sizes, so the leg had no cost to route on nor
+            # to record against the other exchange. Read OWN_BOOK_READS at a time, a 429 retried after
+            # OWN_BOOK_WAITS with jitter so the retries do not meet again. Only the review and a bot
+            # without its quote feed read own books over HTTP: a few seconds more is fine for both.
+            async with gate:
+                for wait in (*OWN_BOOK_WAITS, None):
+                    try:
+                        return await _get(c, "get_order_book", instrument_name=name, depth=1)
+                    except httpx.HTTPStatusError as e:
+                        if e.response.status_code != 429 or wait is None:
+                            return None
+                    await asyncio.sleep(wait * (1 + random.random()))
+            return None
 
         summary, *own = await asyncio.gather(_get(c, "get_book_summary_by_currency", currency="ETH", kind="option"),
                                              *(book(n) for n in need))

@@ -313,22 +313,30 @@ async def _perp_now(leg: dict, perp_fn, with_options: bool) -> dict:
             "note": f"perp hedge, {pace}"}
 
 
-async def preview_books(expiries: list[str], instruments: list[str]) -> dict[str, list[dict]]:
-    """The expiries' books as the bot reads them without its quote feed (bot._books): every option's
-    prices, marks and the forward from one book summary call, the instruments' own books for their
-    sizes. ~1 s, where reading all ~90 books of an expiry took ~13 s and ran into Deribit's per-IP
-    rate limit (20 Nov 2026). The other strikes have no sizes, so the spline weighs them by spread only."""
+async def preview_books(expiries: list[str], instruments: list[str], feed_fn=None) -> dict[str, list[dict]]:
+    """The expiries' books as the bot reads them (bot._books): every option's prices, marks and the
+    forward from one book summary call, the instruments' own top of book and sizes from Deribit's quote
+    channels, opened for the call (QuoteFeed: all quotes within ~0.05 s of one subscribe). Reading each
+    leg's book over HTTP met Deribit's public limit beyond ~5 at once (18 Dec 2026: 7 of 12 legs lost
+    their sizes); a leg the feed misses is still read that way, retried on a 429. The other strikes
+    have no sizes, so the spline weighs them by spread only."""
     import httpx
 
+    from plgo_options.market_data.deribit_quotes import QuoteFeed
     from plgo_options.market_data.smile_recorder import RateLimited
 
     from .bot import _books  # the bot imports this module's neighbours: import here, not at the top
+    feed = (feed_fn or QuoteFeed)()
     try:
-        return await _books(expiries, instruments)
+        if instruments:
+            await feed.start(instruments, timeout=3.0)  # not alive: every own book over HTTP
+        return await _books(expiries, instruments, feed=feed)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 429:  # the page says so (routes: a 503 with a readable message)
             raise RateLimited("Deribit rate limit") from e
         raise
+    finally:
+        await feed.close()
 
 
 def fit_warnings(fits: dict[str, tuple]) -> list[dict]:
