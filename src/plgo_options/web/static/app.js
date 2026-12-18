@@ -267,6 +267,13 @@ function pricerDelta(S, K, T, r, sigma, type) {
 // can produce — so this must be modelled per side, not as one smile. Unlike
 // Flowdesk they charge full time value on ITM legs (their 0.85P, 1.34x in the
 // money, still carries 80% of its intrinsic again in time premium).
+// Deep-in-the-money cut-off for counterparties that mark ITM legs at intrinsic:
+// a leg goes to intrinsic only once |delta| (at their vol, on the shaded forward)
+// reaches this, blending linearly over ± CPTY_ITM_BLEND_BAND. Override per
+// counterparty/asset with itmIntrinsicDelta / itmBlendBand.
+const CPTY_ITM_INTRINSIC_DELTA = 0.85;
+const CPTY_ITM_BLEND_BAND = 0.05;   // blend for |delta| in 0.80-0.90
+
 const CPTY_PRICING = {
   flowdesk: {
     name: "Flowdesk",
@@ -275,6 +282,8 @@ const CPTY_PRICING = {
         model: "otmFlatVolItmIntrinsic",
         otmFlatVol: 95,          // flat wing vol (%) applied to every OTM leg
         itmForwardLeanPct: 4.5,  // forward shaded against the traded option on ITM legs
+        itmIntrinsicDelta: CPTY_ITM_INTRINSIC_DELTA,  // intrinsic only at/above this |delta|
+        itmBlendBand: CPTY_ITM_BLEND_BAND,
         calibratedNote: "Calibrated from your 28 Aug 26 FIL structure (44d).",
       },
       // ETH: not calibrated yet — fill in as you trade ETH with Flowdesk.
@@ -366,7 +375,8 @@ function syncPricingCptySelector(counterparties) {
 }
 
 // Apply a calibrated counterparty methodology to one leg.
-// Returns { prem, ivShown, mode } or null if it can't be applied.
+// Returns { prem, ivShown, mode, delta } or null if it can't be applied. Price,
+// delta and the IV label all come from the same rule.
 function applyCptyPricing(method, { spot, K, T, type, side }) {
   if (!method || method.uncalibrated) return null;
 
@@ -385,7 +395,8 @@ function applyCptyPricing(method, { spot, K, T, type, side }) {
       slope = a.slope + w * (b.slope - a.slope);
     }
     const volPct = base + slope * Math.max(Math.log(K / spot), 0);
-    return { prem: pricerBs(spot, K, T, 0, volPct / 100, type), ivShown: volPct, mode: "bid" };
+    return { prem: pricerBs(spot, K, T, 0, volPct / 100, type), ivShown: volPct, mode: "bid",
+             delta: pricerDelta(spot, K, T, 0, volPct / 100, type) };
   }
 
   // Two-sided vol market: the vol depends on which side WE trade, not on the
@@ -405,25 +416,64 @@ function applyCptyPricing(method, { spot, K, T, type, side }) {
       prem: pricerBs(spot, K, T, 0, volPct / 100, type),
       ivShown: volPct,
       mode: side === "sell" ? "bid" : "ask",
+      delta: pricerDelta(spot, K, T, 0, volPct / 100, type),
     };
   }
 
-  const intrinsic = type === "C" ? Math.max(spot - K, 0) : Math.max(K - spot, 0);
-  if (intrinsic <= 0) {
-    // OTM leg → flat elevated wing vol (their skew, not yours)
-    const sig = method.otmFlatVol / 100;
-    return { prem: pricerBs(spot, K, T, 0, sig, type), ivShown: method.otmFlatVol, mode: "otm" };
-  }
-  // ITM leg → intrinsic only (no time value), forward leaned in their favour.
-  // Call value rises with forward, put value falls. They shade the forward so
+  // Flowdesk-style "otmFlatVolItmIntrinsic": one flat vol, plus intrinsic on a
+  // shaded forward for DEEP in-the-money legs only. They shade the forward so
   // whatever they're trading is worth less to you:
   //   buy call → fwd up   sell call → fwd down
   //   buy put  → fwd down  sell put  → fwd up
+  // Rule (price, delta and IV label all come from here):
+  //   |delta| ≤ lo          → Black-Scholes at the flat vol (time value kept)
+  //   lo < |delta| < hi     → linear blend of the two rules
+  //   |delta| ≥ hi          → intrinsic on the shaded forward ("intr")
+  // with lo/hi = itmIntrinsicDelta ∓ itmBlendBand, |delta| measured at the
+  // counterparty vol on the shaded forward, and every price floored at the
+  // shaded-forward intrinsic. Splitting on "intrinsic > 0" instead priced a put
+  // one cent in the money at 0.0284 and its out-of-the-money neighbour at 0.085.
+  // The shade phases in with moneyness (none at the money, full by the start of
+  // the blend band) so the price is continuous at the money, out-of-the-money
+  // legs keep their plain flat-vol price, and the price stays monotonic in strike.
+  const volPct = method.otmFlatVol;
+  const sig = volPct / 100;
   const lean = (method.itmForwardLeanPct || 0) / 100;
   const sign = type === "C" ? (side === "buy" ? +1 : -1) : (side === "buy" ? -1 : +1);
-  const fLean = spot * (1 + sign * lean);
-  const prem = type === "C" ? Math.max(fLean - K, 0) : Math.max(K - fLean, 0);
-  return { prem, ivShown: 0, mode: "itm" };
+  const fShade = spot * (1 + sign * lean);
+  const intrinsic = type === "C" ? Math.max(fShade - K, 0) : Math.max(K - fShade, 0);
+  const intrDelta = intrinsic > 0 ? (type === "C" ? 1 : -1) : 0;
+  if (!(T > 0) || !(sig > 0)) return { prem: intrinsic, ivShown: 0, mode: "itm", delta: intrDelta };
+
+  const thr = method.itmIntrinsicDelta ?? CPTY_ITM_INTRINSIC_DELTA;
+  const band = method.itmBlendBand ?? CPTY_ITM_BLEND_BAND;
+  const lo = thr - band, hi = thr + band;
+  const absDelta = Math.abs(pricerDelta(fShade, K, T, 0, sig, type));
+  const w = band > 0 ? Math.min(Math.max((absDelta - lo) / (hi - lo), 0), 1) : (absDelta >= thr ? 1 : 0);
+  if (w >= 1) return { prem: intrinsic, ivShown: 0, mode: "itm", delta: intrDelta };
+
+  // Strike where |delta| on the shaded forward reaches lo: the shade is fully
+  // on from there. Bisection in log-strike (call delta falls with K, put |delta| rises).
+  let a = Math.log(fShade) - 20, b = Math.log(fShade) + 20;
+  for (let i = 0; i < 80; i++) {
+    const m = (a + b) / 2, d = Math.abs(pricerDelta(fShade, Math.exp(m), T, 0, sig, type));
+    if ((type === "C") === (d > lo)) a = m; else b = m;
+  }
+  const kLo = Math.exp((a + b) / 2);
+  const depth = type === "C" ? spot - K : K - spot;              // > 0 in the money
+  const reach = type === "C" ? spot - kLo : kLo - spot;
+  const u = depth <= 0 ? 0 : reach > 0 ? Math.min(depth / reach, 1) : 1;
+  const fVol = spot * (1 + sign * lean * u);
+  const bs = pricerBs(fVol, K, T, 0, sig, type);
+  const bsDelta = pricerDelta(fVol, K, T, 0, sig, type);
+  const blended = w * intrinsic + (1 - w) * bs;
+  if (blended <= intrinsic) return { prem: intrinsic, ivShown: 0, mode: "itm", delta: intrDelta };
+  return {
+    prem: blended,
+    ivShown: volPct,
+    mode: w > 0 ? "blend" : (depth > 0 ? "itmVol" : "otm"),
+    delta: w * intrDelta + (1 - w) * bsDelta,
+  };
 }
 
 // Plain-English methodology description shown under the selector.
@@ -480,13 +530,16 @@ function cptyMethodBoxHtml(cptyKey, asset) {
       `quoted an offer, so legs you buy are shown at the mid vol surface.</p>` +
       `<p style="margin:.4rem 0 0;font-size:.68rem;opacity:.75">${method.calibratedNote}</p>`;
   }
+  const thr = method.itmIntrinsicDelta ?? CPTY_ITM_INTRINSIC_DELTA;
+  const band = method.itmBlendBand ?? CPTY_ITM_BLEND_BAND;
   return `<strong>${method.name} methodology</strong> — ${method.calibratedNote}` +
     `<ul style="margin:.35rem 0 0 .9rem;padding:0;list-style:disc">` +
     `<li><strong>Out-of-the-money legs:</strong> priced at a flat <strong>~${method.otmFlatVol}% vol</strong> ` +
     `— they quote one elevated wing vol across strikes and ignore your skew, so options cost more.</li>` +
-    `<li><strong>In-the-money legs:</strong> priced at <strong>intrinsic value only</strong> (no time premium), ` +
-    `with the forward shaded <strong>~${method.itmForwardLeanPct}% against you</strong> ` +
-    `(down for calls they buy, up for puts they buy).</li>` +
+    `<li><strong>In-the-money legs:</strong> same flat vol, with the forward shaded ` +
+    `<strong>~${method.itmForwardLeanPct}% against you</strong> (down for calls they buy, up for puts they buy). ` +
+    `Only <strong>deep</strong> in-the-money legs (|delta| ≥ ${thr}) drop to <strong>intrinsic value only</strong>, ` +
+    `blended in between |delta| ${(thr - band).toFixed(2)} and ${(thr + band).toFixed(2)}. No price is ever below intrinsic.</li>` +
     `</ul>`;
 }
 
@@ -1145,11 +1198,12 @@ function replicateStrategySync() {
 
     let prem = premMid;
     let ivDisplay = ivPct;   // IV shown in the per-leg table
-    let cpMode = null;       // "otm" | "itm" when a counterparty methodology applied
+    let cpMode = null;       // set when a counterparty methodology applied (see applyCptyPricing)
+    let cpDelta = null;      // delta from that same methodology
     if (legCptyCalibrated) {
       // Counterparty marks replace both the mid vol-spread and the reported IV.
       const cpRes = applyCptyPricing(legCptyMethod, { spot, K, T, type: l.type, side: l.side });
-      if (cpRes) { prem = cpRes.prem; ivDisplay = cpRes.ivShown; cpMode = cpRes.mode; }
+      if (cpRes) { prem = cpRes.prem; ivDisplay = cpRes.ivShown; cpMode = cpRes.mode; cpDelta = cpRes.delta ?? null; }
     } else if (volSpreadPts > 0) {
       const vegaPt = Math.abs(pricerBs(spot, K, T, 0, (ivPct + 1) / 100, l.type)
                             - pricerBs(spot, K, T, 0, Math.max(ivPct - 1, 1) / 100, l.type)) / 2;
@@ -1159,7 +1213,7 @@ function replicateStrategySync() {
     const premEth = spot > 0 ? prem / spot : 0;
 
     // Delta this position creates: per-contract delta × signed quantity (underlying units).
-    const deltaPer = pricerDelta(spot, K, T, 0, sigma, l.type);
+    const deltaPer = cpDelta != null ? cpDelta : pricerDelta(spot, K, T, 0, sigma, l.type);
     const posDelta = dir * qty * deltaPer;
 
     // Cost basis for the payoff curves. With a counterparty selected the
@@ -1306,7 +1360,9 @@ function replicateStrategySync() {
       const cpName = d.cp_name || cptyMethod.name;
       const CP_MODE_LABEL = {
         otm: ["flat vol", `${cpName} marks OTM legs at a flat wing vol`],
-        itm: ["intrinsic", `${cpName} marks ITM legs at intrinsic, forward shaded against you`],
+        itm: ["intrinsic", `${cpName} marks deep ITM legs at intrinsic, forward shaded against you`],
+        itmVol: ["flat vol", `${cpName} marks near-the-money ITM legs at their flat vol (time value kept), forward shaded against you`],
+        blend: ["vol/intr blend", `${cpName}: between flat vol and intrinsic (|delta| in the blend band)`],
         bid: ["bid vol", `${cpName} is buying this leg from you — marked at their bid vol`],
         ask: ["ask vol", `${cpName} is selling this leg to you — marked at their ask vol`],
       };

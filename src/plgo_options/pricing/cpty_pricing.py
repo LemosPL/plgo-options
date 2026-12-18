@@ -8,10 +8,10 @@ used before this). Keep the two in sync if either changes.
 
 Two shapes, tagged by "model":
 
-"otm_flat_vol_itm_intrinsic" (Flowdesk FIL) — split by MONEYNESS: OTM legs get
-a flat elevated wing vol (ignoring your skew); ITM legs get intrinsic value
-only (no time premium), with the forward shaded a few % against the option
-they trade.
+"otm_flat_vol_itm_intrinsic" (Flowdesk FIL) — one flat elevated vol (ignoring
+your skew), forward shaded a few % against the option we trade on ITM legs;
+only DEEP ITM legs (|delta| >= ITM_INTRINSIC_DELTA) drop to intrinsic, blended
+in across a delta band, never below intrinsic.
 
 "two_sided_vol" (Keyrock FIL) — split by WHICH SIDE we trade, not by strike: a
 flat bid vol when we sell (they buy from us), a flat ask vol when we buy (they
@@ -26,8 +26,17 @@ from __future__ import annotations
 
 import math
 
-from ..optimization.math_utils import bs_price
+from scipy.stats import norm
+
+from ..optimization.math_utils import bs_greeks, bs_price
 from . import exchange_quotes
+
+# Deep-in-the-money cut-off for counterparties that mark ITM legs at intrinsic:
+# intrinsic only once |delta| (their vol, shaded forward) reaches this, blended
+# linearly over +/- ITM_BLEND_BAND. Override per counterparty/asset with
+# itm_intrinsic_delta / itm_blend_band. Same numbers as app.js.
+ITM_INTRINSIC_DELTA = 0.85
+ITM_BLEND_BAND = 0.05   # blend for |delta| in 0.80-0.90
 
 CPTY_PRICING: dict[str, dict[str, dict]] = {
     "Flowdesk": {
@@ -35,6 +44,8 @@ CPTY_PRICING: dict[str, dict[str, dict]] = {
             "model": "otm_flat_vol_itm_intrinsic",
             "otm_flat_vol": 95.0,          # flat wing vol (%) applied to every OTM leg
             "itm_forward_lean_pct": 4.5,   # forward shaded against the traded option on ITM legs
+            "itm_intrinsic_delta": ITM_INTRINSIC_DELTA,  # intrinsic only at/above this |delta|
+            "itm_blend_band": ITM_BLEND_BAND,
         },
         # ETH: not calibrated yet — fill in as ETH trades with Flowdesk.
     },
@@ -130,18 +141,56 @@ def resolve_price(
         return (price + fee if side == "buy" else max(price - fee, 0.0)), vol_pct
 
     if method["model"] == "otm_flat_vol_itm_intrinsic":
-        intrinsic = max(spot - strike, 0.0) if opt == "C" else max(strike - spot, 0.0)
-        if intrinsic <= 0:
-            vol_pct = method["otm_flat_vol"]
-            price = bs_price(spot, strike, T, 0.0, vol_pct / 100.0, opt)
-            return price, vol_pct
-        # ITM: intrinsic only, forward leaned in the counterparty's favor — the
-        # forward moves against whatever WE'RE trading (buy call/sell put -> fwd
-        # up is bad for the taker; sell call/buy put -> fwd down is bad for us).
-        lean = method["itm_forward_lean_pct"] / 100.0
-        sign = (+1 if side == "buy" else -1) if opt == "C" else (-1 if side == "buy" else +1)
-        f_lean = spot * (1 + sign * lean)
-        price = max(f_lean - strike, 0.0) if opt == "C" else max(strike - f_lean, 0.0)
-        return price, 0.0
+        return _flat_vol_deep_itm_intrinsic(method, spot, strike, T, opt, side)[:2]
 
     return None
+
+
+def _flat_vol_deep_itm_intrinsic(
+    method: dict, spot: float, strike: float, T: float, opt: str, side: str,
+) -> tuple[float, float, float]:
+    """(price, iv_pct used — 0.0 when priced at pure intrinsic, delta) for the
+    Flowdesk-style model. Mirrors applyCptyPricing in app.js:
+
+    |delta| <= lo       Black-Scholes at the flat vol (time value kept)
+    lo < |delta| < hi   linear blend of the two rules
+    |delta| >= hi       intrinsic on the shaded forward
+
+    with lo/hi = itm_intrinsic_delta -/+ itm_blend_band, |delta| at the
+    counterparty vol on the shaded forward, and every price floored at the
+    shaded-forward intrinsic. The forward is shaded against whatever WE trade
+    (buy call/sell put -> fwd up; sell call/buy put -> fwd down); the shade
+    phases in with moneyness (none at the money, full by the start of the
+    blend band), so the price is continuous and monotonic in strike and
+    out-of-the-money legs keep their plain flat-vol price."""
+    vol_pct = method["otm_flat_vol"]
+    sig = vol_pct / 100.0
+    lean = method.get("itm_forward_lean_pct", 0.0) / 100.0
+    sign = (+1 if side == "buy" else -1) if opt == "C" else (-1 if side == "buy" else +1)
+    f_shade = spot * (1 + sign * lean)
+    intrinsic = max(f_shade - strike, 0.0) if opt == "C" else max(strike - f_shade, 0.0)
+    intr_delta = (1.0 if opt == "C" else -1.0) if intrinsic > 0 else 0.0
+    if T <= 0 or sig <= 0:
+        return intrinsic, 0.0, intr_delta
+
+    thr = method.get("itm_intrinsic_delta", ITM_INTRINSIC_DELTA)
+    band = method.get("itm_blend_band", ITM_BLEND_BAND)
+    lo, hi = thr - band, thr + band
+    abs_delta = abs(bs_greeks(f_shade, strike, T, 0.0, sig, opt)[0])
+    w = min(max((abs_delta - lo) / (hi - lo), 0.0), 1.0) if band > 0 else float(abs_delta >= thr)
+    if w >= 1:
+        return intrinsic, 0.0, intr_delta
+
+    # Strike where |delta| on the shaded forward reaches lo; the shade is fully on from there.
+    v = sig * math.sqrt(T)
+    d1 = norm.ppf(lo) if opt == "C" else norm.ppf(1.0 - lo)
+    k_lo = f_shade * math.exp(0.5 * v * v - d1 * v)
+    depth = spot - strike if opt == "C" else strike - spot     # > 0 in the money
+    reach = spot - k_lo if opt == "C" else k_lo - spot
+    u = 0.0 if depth <= 0 else (min(depth / reach, 1.0) if reach > 0 else 1.0)
+    f_vol = spot * (1 + sign * lean * u)
+    bs_delta, _, _, _, bs = bs_greeks(f_vol, strike, T, 0.0, sig, opt)
+    blended = w * intrinsic + (1 - w) * bs
+    if blended <= intrinsic:
+        return intrinsic, 0.0, intr_delta
+    return float(blended), vol_pct, float(w * intr_delta + (1 - w) * bs_delta)
